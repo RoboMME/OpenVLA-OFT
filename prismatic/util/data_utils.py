@@ -132,8 +132,11 @@ class PaddedCollatorForActionPrediction:
         else:
             raise ValueError(f"Unsupported `pixel_values` type = {type(pixel_values)}")
 
-        # Stack all actions
-        actions = [torch.from_numpy(np.copy(instance["actions"])) for instance in instances]
+        # Stack all actions (handle both numpy arrays and torch tensors)
+        actions = []
+        for instance in instances:
+            a = instance["actions"]
+            actions.append(torch.as_tensor(a).clone() if isinstance(a, torch.Tensor) else torch.from_numpy(np.copy(a)))
         actions = torch.stack(actions)
 
         # Stack proprio
@@ -143,6 +146,15 @@ class PaddedCollatorForActionPrediction:
         else:
             proprio = None
 
+        # Stack memory embeddings and masks if present
+        memory_img_emb = None
+        memory_pos_emb = None
+        memory_mask = None
+        if "memory_img_emb" in instances[0] and instances[0]["memory_img_emb"] is not None:
+            memory_img_emb = torch.stack([instance["memory_img_emb"] for instance in instances])
+            memory_pos_emb = torch.stack([instance["memory_pos_emb"] for instance in instances])
+            memory_mask = torch.stack([instance["memory_mask"] for instance in instances])
+
         output = dict(
             pixel_values=pixel_values,
             proprio=proprio,
@@ -151,6 +163,10 @@ class PaddedCollatorForActionPrediction:
             labels=labels,
             actions=actions,
         )
+        if memory_img_emb is not None:
+            output["memory_img_emb"] = memory_img_emb
+            output["memory_pos_emb"] = memory_pos_emb
+            output["memory_mask"] = memory_mask
         if dataset_names is not None:
             output["dataset_names"] = dataset_names
         return output

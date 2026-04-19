@@ -722,6 +722,8 @@ def get_vla_action(
     proprio_projector: Optional[torch.nn.Module] = None,
     noisy_action_projector: Optional[torch.nn.Module] = None,
     use_film: bool = False,
+    memory_tokens: Optional[torch.Tensor] = None,
+    memory_mask: Optional[torch.Tensor] = None,
 ) -> List[np.ndarray]:
     """
     Generate action predictions with the VLA policy.
@@ -780,7 +782,10 @@ def get_vla_action(
         # Generate action
         if action_head is None:
             # Standard VLA output (single-image inputs, discrete actions)
-            action, _ = vla.predict_action(**inputs, unnorm_key=cfg.unnorm_key, do_sample=False)
+            action, _ = vla.predict_action(
+                **inputs, unnorm_key=cfg.unnorm_key, do_sample=False,
+                memory_tokens=memory_tokens, memory_mask=memory_mask,
+            )
         else:
             # Custom action head for continuous actions
             action, _ = vla.predict_action(
@@ -792,6 +797,8 @@ def get_vla_action(
                 noisy_action_projector=noisy_action_projector,
                 action_head=action_head,
                 use_film=use_film,
+                memory_tokens=memory_tokens,
+                memory_mask=memory_mask,
             )
 
     # Return action chunk as list of actions

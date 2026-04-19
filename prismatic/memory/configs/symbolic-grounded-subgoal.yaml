@@ -1,0 +1,14 @@
+representation_type: symbolic
+integration_type: context
+budget: 0
+token_per_image: 16
+num_views: 1
+memory_token_dim: 4096
+token_drop_stride: 8
+token_drop_keptsize: 2048
+
+perceptual_memory:
+  type: frame_sampling
+
+symbolic_memory:
+  type: grounded_subgoal

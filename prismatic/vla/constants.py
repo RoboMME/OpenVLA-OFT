@@ -43,6 +43,12 @@ BRIDGE_CONSTANTS = {
     "PROPRIO_DIM": 7,
     "ACTION_PROPRIO_NORMALIZATION_TYPE": NormalizationType.BOUNDS_Q99,
 }
+ROBOMME_CONSTANTS = {
+    "NUM_ACTIONS_CHUNK": 20,
+    "ACTION_DIM": 8,
+    "PROPRIO_DIM": 8,  # No proprio for RoboMMA
+    "ACTION_PROPRIO_NORMALIZATION_TYPE": NormalizationType.BOUNDS_Q99,
+}
 
 
 # Function to detect robot platform from command line arguments
@@ -57,7 +63,7 @@ def detect_robot_platform():
         return "BRIDGE"
     else:
         # Default to LIBERO if unclear
-        return "LIBERO"
+        return "ROBOMME"
 
 
 # Determine which robot platform to use
@@ -70,6 +76,8 @@ elif ROBOT_PLATFORM == "ALOHA":
     constants = ALOHA_CONSTANTS
 elif ROBOT_PLATFORM == "BRIDGE":
     constants = BRIDGE_CONSTANTS
+elif ROBOT_PLATFORM == "ROBOMME":
+    constants = ROBOMME_CONSTANTS
 
 # Assign constants to global variables
 NUM_ACTIONS_CHUNK = constants["NUM_ACTIONS_CHUNK"]

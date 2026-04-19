@@ -458,17 +458,36 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             return torch.cat((projected_patch_embeddings, proprio_features), dim=1)
         return projected_patch_embeddings
 
-    def _build_multimodal_attention(self, input_embeddings, projected_patch_embeddings, attention_mask):
-        """Build multimodal embeddings and attention mask"""
+    def _build_multimodal_attention(
+        self, input_embeddings, projected_patch_embeddings, attention_mask, prepended_mask=None
+    ):
+        """Build multimodal embeddings and attention mask.
+
+        Args:
+            prepended_mask: Optional (B, num_prepended) mask for tokens prepended to patch embeddings
+                           (e.g., memory tokens). True = valid, False = padding.
+        """
         # Update attention mask
         projected_patch_attention_mask = None
         if attention_mask is not None:
-            projected_patch_attention_mask = torch.full(
-                (projected_patch_embeddings.shape[0], projected_patch_embeddings.shape[1]),
-                fill_value=True,
-                dtype=attention_mask.dtype,
-                device=attention_mask.device,
-            )
+            if prepended_mask is not None:
+                # Memory tokens were prepended: use their mask + all-True for real patches
+                num_prepended = prepended_mask.shape[1]
+                num_real_patches = projected_patch_embeddings.shape[1] - num_prepended
+                real_patch_mask = torch.full(
+                    (projected_patch_embeddings.shape[0], num_real_patches),
+                    fill_value=True,
+                    dtype=attention_mask.dtype,
+                    device=attention_mask.device,
+                )
+                projected_patch_attention_mask = torch.cat([prepended_mask, real_patch_mask], dim=1)
+            else:
+                projected_patch_attention_mask = torch.full(
+                    (projected_patch_embeddings.shape[0], projected_patch_embeddings.shape[1]),
+                    fill_value=True,
+                    dtype=attention_mask.dtype,
+                    device=attention_mask.device,
+                )
 
         # Build multimodal embeddings & attention mask; insert embeddings after <BOS> token (1:)
         multimodal_embeddings = torch.cat(
@@ -495,6 +514,44 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
             return torch.cat([labels[:, :1], projected_patch_labels, labels[:, 1:]], dim=1)
         return None
 
+    def _set_memory_modulation_context(self, memory_tokens, memory_mask, all_actions_mask, projected_patch_embeddings):
+        """Set memory context on wrapped LLaMA decoder layers for memory-as-modulation.
+
+        Computes action_token_positions in the multimodal sequence and sets memory
+        context on all MemoryModulatedLlamaLayer instances. No-op if no layers are wrapped.
+        """
+        if memory_tokens is None:
+            return
+
+        try:
+            from prismatic.models.memory.memory_wrapper import set_memory_context_on_layers
+        except ImportError:
+            return
+
+        # Compute action token positions in the multimodal sequence.
+        # Multimodal sequence: [BOS(1)] [patches(N)] [non-action input_ids tokens] [...]
+        # all_actions_mask is on original input_ids. After inserting patches after BOS,
+        # non-BOS positions shift by num_patches.
+        num_patches = projected_patch_embeddings.shape[1]
+
+        # action positions = original_positions + num_patches (action tokens are never at BOS)
+        action_positions_in_multimodal = (all_actions_mask.nonzero(as_tuple=False)[:, 1] + num_patches).reshape(
+            all_actions_mask.shape[0], -1
+        )  # (B, num_action_tokens)
+
+        set_memory_context_on_layers(
+            self.language_model, memory_tokens, memory_mask, action_positions_in_multimodal
+        )
+
+    def _clear_memory_modulation_context(self):
+        """Clear memory context on all wrapped decoder layers. No-op if no layers are wrapped."""
+        try:
+            from prismatic.models.memory.memory_wrapper import clear_memory_context_on_layers
+
+            clear_memory_context_on_layers(self.language_model)
+        except (ImportError, RuntimeError):
+            pass
+
     # === Core Prismatic VLM `forward()` Logic ===
     def forward(
         self,
@@ -515,6 +572,8 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
         noisy_action_projector=None,
         diffusion_timestep_embeddings=None,
         use_film: bool = False,
+        memory_tokens: Optional[torch.FloatTensor] = None,
+        memory_mask: Optional[torch.BoolTensor] = None,
     ) -> Union[Tuple, PrismaticCausalLMOutputWithPast]:
         """Run a forward pass through the VLM, returning a PrismaticCausalLMOutputWithPast instance."""
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
@@ -597,10 +656,14 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
                     (projected_patch_embeddings, diffusion_timestep_embeddings), dim=1
                 )
 
+            # Save 2D action mask for memory modulation before it may get unsqueezed
+            all_actions_mask_2d = all_actions_mask  # (B, seq_len)
+
             # Process action embeddings
             if noisy_actions is not None:
                 # Get mask corresponding to all action tokens
                 all_actions_mask = self._process_action_masks(labels)
+                all_actions_mask_2d = all_actions_mask  # refresh 2D mask
 
                 # Reshape noisy actions into individual action tokens
                 # noisy_actions: (B, chunk_len, action_dim) -> (B, chunk_len * action_dim, 1)
@@ -620,13 +683,32 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
                 all_actions_mask = all_actions_mask.unsqueeze(-1)  # (B, seq_len, 1)
                 input_embeddings = input_embeddings * ~all_actions_mask
 
+            # [Memory-as-Context] Prepend memory tokens before vision patches
+            memory_prepended_mask = None
+            if memory_tokens is not None:
+                # memory_tokens: (B, budget, D) already in LLM embedding space
+                memory_tokens = memory_tokens.to(projected_patch_embeddings.dtype).to(projected_patch_embeddings.device)
+                if memory_mask is not None:
+                    memory_prepended_mask = memory_mask.to(attention_mask.dtype).to(attention_mask.device)
+                else:
+                    memory_prepended_mask = torch.ones(
+                        memory_tokens.shape[:2], dtype=attention_mask.dtype, device=attention_mask.device
+                    )
+                # Prepend memory tokens to projected patch embeddings
+                projected_patch_embeddings = torch.cat([memory_tokens, projected_patch_embeddings], dim=1)
+
             # Build multimodal embeddings & attention mask
             multimodal_embeddings, multimodal_attention_mask = self._build_multimodal_attention(
-                input_embeddings, projected_patch_embeddings, attention_mask
+                input_embeddings, projected_patch_embeddings, attention_mask, prepended_mask=memory_prepended_mask
             )
 
             # Build labels for multimodal sequence if needed
             multimodal_labels = self._build_multimodal_labels(labels, projected_patch_embeddings)
+
+            # [Memory-as-Modulation] Set memory context on wrapped decoder layers
+            self._set_memory_modulation_context(
+                memory_tokens, memory_mask, all_actions_mask_2d, projected_patch_embeddings
+            )
 
             # Dispatch to language model
             language_model_output = self.language_model(
@@ -641,6 +723,9 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
                 output_hidden_states=output_hidden_states,
                 return_dict=return_dict,
             )
+
+            # [Memory-as-Modulation] Clear memory context after forward pass
+            self._clear_memory_modulation_context()
 
         # === Otherwise =>> Assume Invalid! ===
         elif (input_ids.shape[0] != pixel_values.shape[0]) or (inputs_embeds.shape[0] != pixel_values.shape[0]):
@@ -950,6 +1035,8 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         action_head=None,
         noisy_action_projector=None,
         use_film: bool = False,
+        memory_tokens: Optional[torch.FloatTensor] = None,
+        memory_mask: Optional[torch.BoolTensor] = None,
         **kwargs: str,
     ) -> np.ndarray:
         """Predict actions from input sequence, with options for different prediction methods.
@@ -1010,6 +1097,14 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
                 projected_patch_embeddings, proprio, proprio_projector
             )
 
+        # [Memory-as-Context] Prepend memory tokens before vision patches at inference
+        if memory_tokens is not None:
+            memory_tokens = memory_tokens.to(projected_patch_embeddings.dtype).to(projected_patch_embeddings.device)
+            if memory_mask is not None:
+                # Zero out padding memory tokens so they don't contribute to attention
+                memory_tokens = memory_tokens * memory_mask.unsqueeze(-1).to(memory_tokens.dtype)
+            projected_patch_embeddings = torch.cat([memory_tokens, projected_patch_embeddings], dim=1)
+
         # Use diffusion if provided, otherwise use regression or discrete prediction
         use_diffusion = noisy_action_projector is not None and hasattr(action_head, "noise_scheduler")
 
@@ -1019,6 +1114,13 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
             NUM_PATCHES += 1
         if use_diffusion:
             NUM_PATCHES += 1
+        if memory_tokens is not None:
+            NUM_PATCHES += memory_tokens.shape[1]
+
+        # [Memory-as-Modulation] Set memory context on wrapped decoder layers for inference
+        self._set_memory_modulation_context(
+            memory_tokens, memory_mask, all_actions_mask, projected_patch_embeddings
+        )
 
         if use_diffusion:
             # Sample random noise with shape equal to output action, used as the starting state for reverse diffusion
@@ -1051,6 +1153,9 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
                 NUM_PROMPT_TOKENS,
                 action_head,
             )
+
+        # [Memory-as-Modulation] Clear memory context after inference
+        self._clear_memory_modulation_context()
 
         # Unnormalize predicted actions
         actions = self._unnormalize_actions(normalized_actions, unnorm_key)

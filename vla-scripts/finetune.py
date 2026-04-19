@@ -117,6 +117,10 @@ class FinetuneConfig:
     run_id_override: Optional[str] = None            # Optional string to override the run ID with
     wandb_log_freq: int = 10                         # WandB logging frequency in steps
 
+    # Memory configuration
+    memory_config: Optional[str] = None              # Path to memory YAML config (e.g., "perceptual-framesamp-context.yaml")
+    memory_data_dir: Optional[str] = None            # Path to preprocessed RoboMME data directory
+
     # fmt: on
 
 
@@ -281,6 +285,8 @@ def run_forward_pass(
     num_patches,
     compute_diffusion_l1=False,
     num_diffusion_steps_train=None,
+    use_memory=False,
+    memory_feature_encoder=None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
     Compute model forward pass and metrics for both training and validation.
@@ -323,6 +329,24 @@ def run_forward_pass(
     else:
         noise, noisy_actions, diffusion_timestep_embeddings = None, None, None
 
+    # Prepare memory tokens if available
+    memory_tokens = None
+    memory_mask = None
+    if use_memory:
+        memory_img_emb = batch.get("memory_img_emb")
+        memory_pos_emb = batch.get("memory_pos_emb")
+        memory_mask = batch.get("memory_mask")
+        if memory_img_emb is not None:
+            memory_img_emb = memory_img_emb.to(torch.bfloat16).to(device_id)
+            memory_pos_emb = memory_pos_emb.to(torch.bfloat16).to(device_id)
+            memory_mask = memory_mask.to(device_id)
+            # Fuse image_emb + pos_emb → LLM-dim memory tokens via MemoryFeatureEncoder
+            if memory_feature_encoder is not None:
+                memory_tokens = memory_feature_encoder(memory_img_emb, memory_pos_emb)
+            else:
+                # Fallback: use raw image embeddings directly (no pos_emb fusion)
+                memory_tokens = memory_img_emb
+
     # VLA forward pass
     with torch.autocast("cuda", dtype=torch.bfloat16):
         output: CausalLMOutputWithPast = vla(
@@ -337,6 +361,8 @@ def run_forward_pass(
             noisy_action_projector=noisy_action_projector if use_diffusion else None,
             diffusion_timestep_embeddings=diffusion_timestep_embeddings if use_diffusion else None,
             use_film=use_film,
+            memory_tokens=memory_tokens,
+            memory_mask=memory_mask,
         )
 
     # Get action masks needed for logging
@@ -413,6 +439,8 @@ def run_forward_pass(
                         next_actions_mask=next_actions_mask,
                         use_proprio=use_proprio,
                         use_film=use_film,
+                        use_memory=use_memory,
+                        memory_feature_encoder=memory_feature_encoder,
                     )
 
         metrics.update(
@@ -455,6 +483,8 @@ def run_diffusion_sampling(
     next_actions_mask,
     use_proprio,
     use_film,
+    use_memory=False,
+    memory_feature_encoder=None,
 ) -> torch.Tensor:
     """
     Run diffusion sampling (reverse diffusion) to generate actions.
@@ -498,6 +528,22 @@ def run_diffusion_sampling(
         )  # (B, llm_dim)
         diffusion_timestep_embeddings = diffusion_timestep_embeddings.unsqueeze(1)  # (B, 1, llm_dim)
 
+        # Prepare memory tokens for diffusion sampling
+        memory_tokens = None
+        memory_mask = None
+        if use_memory:
+            memory_img_emb = batch.get("memory_img_emb")
+            memory_pos_emb = batch.get("memory_pos_emb")
+            memory_mask = batch.get("memory_mask")
+            if memory_img_emb is not None:
+                memory_img_emb = memory_img_emb.to(torch.bfloat16).to(device_id)
+                memory_pos_emb = memory_pos_emb.to(torch.bfloat16).to(device_id)
+                memory_mask = memory_mask.to(device_id)
+                if memory_feature_encoder is not None:
+                    memory_tokens = memory_feature_encoder(memory_img_emb, memory_pos_emb)
+                else:
+                    memory_tokens = memory_img_emb
+
         with torch.autocast("cuda", dtype=torch.bfloat16):
             output = vla(
                 input_ids=batch["input_ids"].to(device_id),
@@ -511,6 +557,8 @@ def run_diffusion_sampling(
                 noisy_action_projector=noisy_action_projector,
                 diffusion_timestep_embeddings=diffusion_timestep_embeddings,
                 use_film=use_film,
+                memory_tokens=memory_tokens,
+                memory_mask=memory_mask,
             )
             # Get last layer hidden states
             last_hidden_states = output.hidden_states[-1]  # (B, seq_len, D)
@@ -645,6 +693,24 @@ def save_training_checkpoint(
                 vla.module.vision_backbone.state_dict(), checkpoint_dir / f"vision_backbone--{checkpoint_name_suffix}"
             )
 
+        # Save memory modulation module parameters (only for modulation mode which adds new modules)
+        if cfg.memory_config is not None:
+            from prismatic.models.memory.memory_wrapper import get_memory_module_parameters
+
+            memory_params = get_memory_module_parameters(vla.module)
+            if memory_params:
+                memory_state = {}
+                for name, param in vla.module.named_parameters():
+                    if "mem_attn" in name or "mem_film_norm" in name:
+                        memory_state[name] = param.detach().cpu().clone()
+                if memory_state:
+                    torch.save(memory_state, checkpoint_dir / f"memory_modules--{checkpoint_name_suffix}")
+            if memory_feature_encoder is not None:
+                torch.save(
+                    memory_feature_encoder.state_dict(),
+                    checkpoint_dir / f"memory_feature_encoder--{checkpoint_name_suffix}",
+                )
+
     # Wait for model components to be saved
     dist.barrier()
 
@@ -724,6 +790,8 @@ def run_validation(
                 num_patches=num_patches,
                 compute_diffusion_l1=True,
                 num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
+                use_memory=(cfg.memory_config is not None),
+                memory_feature_encoder=memory_feature_encoder,
             )
 
             # Add the loss value to the metrics
@@ -871,6 +939,77 @@ def finetune(cfg: FinetuneConfig) -> None:
             vla.model.vision_backbone.load_state_dict(state_dict)
         vla.model.vision_backbone = vla.model.vision_backbone.to(device_id)
 
+    # Memory modulation setup (must be after LoRA, before DDP)
+    memory_cfg = None
+    if cfg.memory_config is not None:
+        from prismatic.memory.config import load_memory_config
+        memory_cfg = load_memory_config(cfg.memory_config)
+        print(f"Memory config: repr={memory_cfg.representation_type}, integ={memory_cfg.integration_type}")
+
+        # [Memory freeze] Memory tokens were precomputed using the FROZEN vision backbone
+        # (raw features BEFORE projector, shape: vision_dim=2176). To keep current-observation
+        # vision features consistent with precomputed memory features, we freeze ALL inner
+        # vision-backbone params (base weights + LoRA adapters from peft's all-linear targeting).
+        #
+        # The PROJECTOR stays trainable — it only affects current-obs features, not memory.
+        # Memory tokens bypass the projector and go through MemoryFeatureEncoder (which maps
+        # raw features + pos_emb → LLM dim), so the projector can train freely without
+        # creating a train/memory mismatch.
+        #
+        # If FiLM is also enabled: the inner (wrapped) backbone is still frozen, but the
+        # newly-added FiLM scale/shift layers remain trainable (since they sit on the
+        # current-obs path and don't interact with memory tokens).
+        if memory_cfg.representation_type == "perceptual":
+            # Locate the vision-backbone module (potentially wrapped by FiLM)
+            vb_module = vla.model.vision_backbone if hasattr(vla, "model") else vla.vision_backbone
+            if vb_module.__class__.__name__ == "FiLMedPrismaticVisionBackbone":
+                inner_backbone = vb_module.vision_backbone
+                print("[Memory] FiLM detected — freezing inner backbone only; FiLM layers stay trainable")
+            else:
+                inner_backbone = vb_module
+
+            n_base = n_lora = 0
+            for name, param in inner_backbone.named_parameters():
+                if not param.requires_grad:
+                    continue
+                param.requires_grad = False
+                if "lora" in name.lower():
+                    n_lora += 1
+                else:
+                    n_base += 1
+            print(
+                f"[Memory] Froze vision_backbone: {n_base} base + {n_lora} LoRA params "
+                f"(memory tokens require frozen backbone weights)"
+            )
+            print("[Memory] Projector stays trainable (memory tokens bypass it via MemoryFeatureEncoder)")
+
+        if memory_cfg.integration_type == "modulation" and memory_cfg.representation_type == "perceptual":
+            from prismatic.models.memory.memory_wrapper import wrap_llama_with_memory
+            wrap_llama_with_memory(vla, llm_dim=vla.llm_dim)
+            if cfg.resume:
+                # Load memory module checkpoints if resuming
+                state_dict = load_checkpoint("memory_modules", cfg.vla_path, cfg.resume_step)
+                for name, param in vla.named_parameters():
+                    if "mem_attn" in name or "mem_film_norm" in name:
+                        if name in state_dict:
+                            param.data = state_dict[name].to(param.device)
+
+    # Instantiate MemoryFeatureEncoder for perceptual memory (fuses image_emb + pos_emb → LLM dim)
+    memory_feature_encoder = None
+    if memory_cfg is not None and memory_cfg.representation_type == "perceptual":
+        from prismatic.models.memory.mem_encoder import MemoryFeatureEncoder
+        memory_feature_encoder = MemoryFeatureEncoder(
+            vision_dim=memory_cfg.vision_dim,
+            pos_emb_dim=memory_cfg.pos_emb_dim,
+            pos_hidden_dim=memory_cfg.pos_hidden_dim,
+            output_dim=memory_cfg.memory_token_dim,
+            use_pos_emb=memory_cfg.use_pos_emb,
+        ).to(device_id)
+        if cfg.resume:
+            state_dict = load_checkpoint("memory_feature_encoder", cfg.vla_path, cfg.resume_step)
+            memory_feature_encoder.load_state_dict(state_dict)
+        print(f"MemoryFeatureEncoder: vision_dim={memory_cfg.vision_dim}, pos_emb_dim={memory_cfg.pos_emb_dim} → {memory_cfg.memory_token_dim}")
+
     # Wrap VLA with DDP
     vla = wrap_ddp(vla, device_id, find_unused=True)
 
@@ -922,6 +1061,9 @@ def finetune(cfg: FinetuneConfig) -> None:
     # For diffusion, a single diffusion timestep embedding is appended to the end of the vision patch embeddings
     if cfg.use_diffusion:
         NUM_PATCHES += 1
+    # Memory-as-context: memory tokens are prepended to vision patches
+    if memory_cfg is not None and memory_cfg.representation_type == "perceptual" and memory_cfg.integration_type == "context":
+        NUM_PATCHES += memory_cfg.budget
 
     # Instantiate optimizer
     trainable_params = [param for param in vla.parameters() if param.requires_grad]
@@ -931,6 +1073,10 @@ def finetune(cfg: FinetuneConfig) -> None:
         trainable_params += [param for param in noisy_action_projector.parameters() if param.requires_grad]
     if cfg.use_proprio:
         trainable_params += [param for param in proprio_projector.parameters() if param.requires_grad]
+    if memory_feature_encoder is not None:
+        trainable_params += [param for param in memory_feature_encoder.parameters() if param.requires_grad]
+    # Note: memory modulation params are already included in vla.parameters() since
+    # MemoryModulatedLlamaLayer is registered in the LLaMA module tree. No need to add again.
     print(f"# total trainable params: {sum(p.numel() for p in trainable_params)}")
     optimizer = AdamW(trainable_params, lr=cfg.learning_rate)
 
@@ -967,23 +1113,39 @@ def finetune(cfg: FinetuneConfig) -> None:
     use_wrist_image = cfg.num_images_in_input > 1
 
     # Create training and optional validation datasets
-    batch_transform = RLDSBatchTransform(
-        action_tokenizer,
-        processor.tokenizer,
-        image_transform=processor.image_processor.apply_transform,
-        prompt_builder_fn=PurePromptBuilder,
-        use_wrist_image=use_wrist_image,
-        use_proprio=cfg.use_proprio,
-    )
-    train_dataset = RLDSDataset(
-        cfg.data_root_dir,
-        cfg.dataset_name,
-        batch_transform,
-        resize_resolution=tuple(vla.module.config.image_sizes),
-        shuffle_buffer_size=cfg.shuffle_buffer_size,
-        image_aug=cfg.image_aug,
-    )
+    if memory_cfg is not None and cfg.memory_data_dir is not None:
+        # Use RoboMME memory dataset
+        from prismatic.vla.datasets.robomme_dataset import RoboMMEMemoryDataset
+        train_dataset = RoboMMEMemoryDataset(
+            dataset_path=cfg.memory_data_dir,
+            memory_config=memory_cfg,
+            action_tokenizer=action_tokenizer,
+            tokenizer=processor.tokenizer,
+            image_transform=processor.image_processor.apply_transform,
+            prompt_builder_fn=PurePromptBuilder,
+            use_wrist_image=use_wrist_image,
+            use_proprio=cfg.use_proprio,
+        )
+    else:
+        batch_transform = RLDSBatchTransform(
+            action_tokenizer,
+            processor.tokenizer,
+            image_transform=processor.image_processor.apply_transform,
+            prompt_builder_fn=PurePromptBuilder,
+            use_wrist_image=use_wrist_image,
+            use_proprio=cfg.use_proprio,
+        )
+        train_dataset = RLDSDataset(
+            cfg.data_root_dir,
+            cfg.dataset_name,
+            batch_transform,
+            resize_resolution=tuple(vla.module.config.image_sizes),
+            shuffle_buffer_size=cfg.shuffle_buffer_size,
+            image_aug=cfg.image_aug,
+        )
     if cfg.use_val_set:
+        if use_memory_dataset:
+            raise NotImplementedError("Validation set is not yet supported with RoboMME memory dataset")
         val_dataset = RLDSDataset(
             cfg.data_root_dir,
             cfg.dataset_name,
@@ -1002,12 +1164,35 @@ def finetune(cfg: FinetuneConfig) -> None:
     collator = PaddedCollatorForActionPrediction(
         processor.tokenizer.model_max_length, processor.tokenizer.pad_token_id, padding_side="right"
     )
+    use_memory_dataset = memory_cfg is not None and cfg.memory_data_dir is not None
+
+    # For map-style RoboMME dataset with DDP, need DistributedSampler for cross-rank sharding
+    train_sampler = None
+    if use_memory_dataset:
+        from torch.utils.data import DistributedSampler
+
+        train_sampler = DistributedSampler(
+            train_dataset,
+            num_replicas=distributed_state.num_processes,
+            rank=distributed_state.process_index,
+            shuffle=True,
+        )
+
+    def seed_worker(worker_id):
+        """Seed Python random module in DataLoader workers for augmentation diversity."""
+        import random
+
+        worker_seed = torch.initial_seed() % 2**32
+        random.seed(worker_seed)
+
     dataloader = DataLoader(
         train_dataset,
         batch_size=cfg.batch_size,
-        sampler=None,
+        sampler=train_sampler,
+        shuffle=(not use_memory_dataset),  # RLDS handles its own shuffling; RoboMME uses sampler
         collate_fn=collator,
-        num_workers=0,  # Important: Set to 0 if using RLDS, which uses its own parallelism
+        num_workers=4 if use_memory_dataset else 0,
+        worker_init_fn=seed_worker if use_memory_dataset else None,
     )
     if cfg.use_val_set:
         val_batch_size = cfg.batch_size
@@ -1028,11 +1213,20 @@ def finetune(cfg: FinetuneConfig) -> None:
         "next_actions_l1_loss": deque(maxlen=cfg.grad_accumulation_steps),
     }
 
+    # Create an infinite batch iterator (RLDS loops implicitly; RoboMME map-style dataset needs explicit cycling)
+    def infinite_dataloader(dl):
+        epoch = 0
+        while True:
+            if train_sampler is not None:
+                train_sampler.set_epoch(epoch)
+            yield from dl
+            epoch += 1
+
     # Start training
     with tqdm.tqdm(total=cfg.max_steps, leave=False) as progress:
         vla.train()
         optimizer.zero_grad()
-        for batch_idx, batch in enumerate(dataloader):
+        for batch_idx, batch in enumerate(infinite_dataloader(dataloader)):
             # Compute training metrics and loss
             compute_diffusion_l1 = cfg.use_diffusion and batch_idx % cfg.diffusion_sample_freq == 0
             loss, metrics = run_forward_pass(
@@ -1050,6 +1244,8 @@ def finetune(cfg: FinetuneConfig) -> None:
                 num_patches=NUM_PATCHES,
                 compute_diffusion_l1=compute_diffusion_l1,
                 num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
+                use_memory=use_memory_dataset,
+                memory_feature_encoder=memory_feature_encoder,
             )
 
             # Normalize loss to account for gradient accumulation

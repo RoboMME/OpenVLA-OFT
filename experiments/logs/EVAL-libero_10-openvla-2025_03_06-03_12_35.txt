@@ -1,0 +1,175 @@
+Task suite: libero_10
+Using default initial states
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 1...
+Success: True
+# episodes completed so far: 1
+# successes: 1 (100.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 2...
+Success: True
+# episodes completed so far: 2
+# successes: 2 (100.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 3...
+Success: True
+# episodes completed so far: 3
+# successes: 3 (100.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 4...
+Success: True
+# episodes completed so far: 4
+# successes: 4 (100.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 5...
+Success: True
+# episodes completed so far: 5
+# successes: 5 (100.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 6...
+Success: True
+# episodes completed so far: 6
+# successes: 6 (100.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 7...
+Success: True
+# episodes completed so far: 7
+# successes: 7 (100.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 8...
+Success: True
+# episodes completed so far: 8
+# successes: 8 (100.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 9...
+Success: False
+# episodes completed so far: 9
+# successes: 8 (88.9%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 10...
+Saved rollout MP4 at path ./rollouts/2025_03_06/2025_03_06-03_12_35--episode=10--success=True--task=put_both_the_alphabet_soup_and_the_tomato_sauce_in.mp4
+Success: True
+# episodes completed so far: 10
+# successes: 9 (90.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 11...
+Success: True
+# episodes completed so far: 11
+# successes: 10 (90.9%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 12...
+Success: True
+# episodes completed so far: 12
+# successes: 11 (91.7%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 13...
+Success: True
+# episodes completed so far: 13
+# successes: 12 (92.3%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 14...
+Success: True
+# episodes completed so far: 14
+# successes: 13 (92.9%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 15...
+Success: False
+# episodes completed so far: 15
+# successes: 13 (86.7%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 16...
+Success: True
+# episodes completed so far: 16
+# successes: 14 (87.5%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 17...
+Success: True
+# episodes completed so far: 17
+# successes: 15 (88.2%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 18...
+Success: True
+# episodes completed so far: 18
+# successes: 16 (88.9%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 19...
+Success: True
+# episodes completed so far: 19
+# successes: 17 (89.5%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 20...
+Saved rollout MP4 at path ./rollouts/2025_03_06/2025_03_06-03_12_35--episode=20--success=True--task=put_both_the_alphabet_soup_and_the_tomato_sauce_in.mp4
+Success: True
+# episodes completed so far: 20
+# successes: 18 (90.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 21...
+Success: True
+# episodes completed so far: 21
+# successes: 19 (90.5%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 22...
+Success: True
+# episodes completed so far: 22
+# successes: 20 (90.9%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 23...
+Success: True
+# episodes completed so far: 23
+# successes: 21 (91.3%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 24...
+Success: True
+# episodes completed so far: 24
+# successes: 22 (91.7%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 25...
+Success: True
+# episodes completed so far: 25
+# successes: 23 (92.0%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 26...
+Success: True
+# episodes completed so far: 26
+# successes: 24 (92.3%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 27...
+Success: False
+# episodes completed so far: 27
+# successes: 24 (88.9%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 28...
+Success: False
+# episodes completed so far: 28
+# successes: 24 (85.7%)
+
+Task: put both the alphabet soup and the tomato sauce in the basket
+Starting episode 29...

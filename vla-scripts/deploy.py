@@ -2,6 +2,13 @@
 deploy.py
 
 Starts VLA server which the client can query to get robot actions.
+
+Supports perceptual memory (frame sampling / token dropping) via a stateful
+OnlineMemoryBuffer that accumulates vision features across steps within an episode.
+
+Endpoints:
+  POST /act     — predict action for a given observation (adds frame to memory buffer)
+  POST /reset   — reset memory buffer for a new episode
 """
 
 import os.path
@@ -47,7 +54,8 @@ def get_openvla_prompt(instruction: str, openvla_path: Union[str, Path]) -> str:
 class OpenVLAServer:
     def __init__(self, cfg) -> Path:
         """
-        A simple server for OpenVLA models; exposes `/act` to predict an action for a given observation + instruction.
+        A stateful server for OpenVLA models; exposes `/act` to predict an action
+        and `/reset` to reset the memory buffer between episodes.
         """
         self.cfg = cfg
 
@@ -74,6 +82,104 @@ class OpenVLAServer:
         # Get expected image dimensions
         self.resize_size = get_image_resize_size(cfg)
 
+        # --- Memory setup ---
+        self.memory_buffer = None
+        self.memory_feature_encoder = None
+        self.memory_cfg = None
+
+        if cfg.memory_config is not None:
+            from prismatic.memory.config import load_memory_config
+
+            self.memory_cfg = load_memory_config(cfg.memory_config)
+            print(f"Memory config: repr={self.memory_cfg.representation_type}, integ={self.memory_cfg.integration_type}")
+
+            if self.memory_cfg.representation_type == "perceptual":
+                from prismatic.models.memory.mem_encoder import MemoryFeatureEncoder
+                from prismatic.models.memory.online_buffer import OnlineMemoryBuffer
+
+                # MemoryFeatureEncoder: fuses image_emb + pos_emb → LLM dim
+                self.memory_feature_encoder = MemoryFeatureEncoder(
+                    vision_dim=self.memory_cfg.vision_dim,
+                    pos_emb_dim=self.memory_cfg.pos_emb_dim,
+                    pos_hidden_dim=self.memory_cfg.pos_hidden_dim,
+                    output_dim=self.memory_cfg.memory_token_dim,
+                    use_pos_emb=self.memory_cfg.use_pos_emb,
+                ).to(cfg.device)
+
+                # Load MemoryFeatureEncoder weights
+                encoder_path = self._find_checkpoint("memory_feature_encoder")
+                if encoder_path is not None:
+                    self.memory_feature_encoder.load_state_dict(torch.load(encoder_path, map_location=cfg.device))
+                    print(f"Loaded MemoryFeatureEncoder from {encoder_path}")
+                self.memory_feature_encoder.eval()
+
+                # OnlineMemoryBuffer: encodes frames online via frozen vision backbone
+                self.memory_buffer = OnlineMemoryBuffer(
+                    vision_backbone=self.vla.vision_backbone,
+                    image_transform=self.processor.image_processor.apply_transform,
+                    memory_config=self.memory_cfg,
+                    device=cfg.device,
+                    num_views=self.memory_cfg.num_views,
+                )
+                print(f"OnlineMemoryBuffer initialized: type={self.memory_cfg.perceptual_memory.type}, "
+                      f"budget={self.memory_cfg.budget}")
+
+    def _find_checkpoint(self, module_name: str) -> Optional[str]:
+        """Find a checkpoint file for a given module name in the pretrained checkpoint dir."""
+        ckpt_dir = Path(self.cfg.pretrained_checkpoint)
+        if not ckpt_dir.is_dir():
+            # It might be a HF hub path; try the parent
+            return None
+        for f in ckpt_dir.iterdir():
+            if f.name.startswith(module_name) and f.is_file():
+                return str(f)
+        return None
+
+    def _prepare_memory_tokens(self, observation: Dict[str, Any]):
+        """Add current observation to memory buffer and produce memory tokens.
+
+        Returns (memory_tokens, memory_mask) as torch tensors, or (None, None).
+        """
+        if self.memory_buffer is None:
+            return None, None
+
+        # Add current frame to buffer
+        image = np.array(observation["full_image"], dtype=np.uint8)
+        state = np.array(observation.get("state", np.zeros(8)), dtype=np.float32)
+        self.memory_buffer.add_step(image, state)
+
+        # Get raw memory embeddings
+        memory_img_emb, memory_pos_emb, memory_mask = self.memory_buffer.get_memory()
+
+        # Convert to tensors
+        memory_img_emb = torch.from_numpy(memory_img_emb).unsqueeze(0).to(torch.bfloat16).to(self.cfg.device)
+        memory_pos_emb = torch.from_numpy(memory_pos_emb).unsqueeze(0).to(torch.bfloat16).to(self.cfg.device)
+        memory_mask = torch.from_numpy(memory_mask).unsqueeze(0).to(self.cfg.device)
+
+        # Fuse image_emb + pos_emb → LLM-dim memory tokens
+        with torch.no_grad():
+            memory_tokens = self.memory_feature_encoder(memory_img_emb, memory_pos_emb)
+
+        return memory_tokens, memory_mask
+
+    def reset_memory(self, payload: Dict[str, Any] = None):
+        """Reset memory buffer for a new episode. Optionally add video demo frames."""
+        if self.memory_buffer is not None:
+            self.memory_buffer.reset()
+            print("[deploy] Memory buffer reset")
+
+        # If payload contains pre-trajectory frames (video demo), add them
+        if payload is not None and "images" in payload:
+            images = payload["images"]
+            states = payload.get("states", [np.zeros(8, dtype=np.float32)] * len(images))
+            for img, state in zip(images, states):
+                self.memory_buffer.add_step(
+                    np.array(img, dtype=np.uint8),
+                    np.array(state, dtype=np.float32),
+                )
+            print(f"[deploy] Added {len(images)} pre-trajectory frames to memory buffer")
+
+        return JSONResponse({"status": "ok"})
 
     def get_server_action(self, payload: Dict[str, Any]) -> str:
         try:
@@ -85,8 +191,20 @@ class OpenVLAServer:
             observation = payload
             instruction = observation["instruction"]
 
+            # Prepare memory tokens from buffer
+            memory_tokens, memory_mask = self._prepare_memory_tokens(observation)
+
             action = get_vla_action(
-                self.cfg, self.vla, self.processor, observation, instruction, action_head=self.action_head, proprio_projector=self.proprio_projector, use_film=self.cfg.use_film,
+                self.cfg,
+                self.vla,
+                self.processor,
+                observation,
+                instruction,
+                action_head=self.action_head,
+                proprio_projector=self.proprio_projector,
+                use_film=self.cfg.use_film,
+                memory_tokens=memory_tokens,
+                memory_mask=memory_mask,
             )
 
             if double_encode:
@@ -101,9 +219,25 @@ class OpenVLAServer:
             )
             return "error"
 
+    def add_frame(self, payload: Dict[str, Any]):
+        """Add a frame to the memory buffer without running inference.
+
+        Used during open-loop action execution so the buffer sees every frame,
+        matching training where every timestep is in the buffer.
+        """
+        if self.memory_buffer is None:
+            return JSONResponse({"status": "no_memory"})
+
+        image = np.array(payload["full_image"], dtype=np.uint8)
+        state = np.array(payload.get("state", np.zeros(8)), dtype=np.float32)
+        self.memory_buffer.add_step(image, state)
+        return JSONResponse({"status": "ok", "step_idx": self.memory_buffer.step_idx})
+
     def run(self, host: str = "0.0.0.0", port: int = 8777) -> None:
         self.app = FastAPI()
         self.app.post("/act")(self.get_server_action)
+        self.app.post("/reset")(self.reset_memory)
+        self.app.post("/add_frame")(self.add_frame)
         uvicorn.run(self.app, host=host, port=port)
 
 
@@ -114,6 +248,7 @@ class DeployConfig:
     # Server Configuration
     host: str = "0.0.0.0"                                               # Host IP Address
     port: int = 8777                                                    # Host Port
+    device: str = "cuda:0"                                              # Device
 
     #################################################################################################################
     # Model-specific parameters
@@ -138,6 +273,9 @@ class DeployConfig:
 
     load_in_8bit: bool = False                       # (For OpenVLA only) Load with 8-bit quantization
     load_in_4bit: bool = False                       # (For OpenVLA only) Load with 4-bit quantization
+
+    # Memory configuration
+    memory_config: Optional[str] = None              # Path to memory YAML config (e.g., "perceptual-framesamp-context.yaml")
 
     #################################################################################################################
     # Utils

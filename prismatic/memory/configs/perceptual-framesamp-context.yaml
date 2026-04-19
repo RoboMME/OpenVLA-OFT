@@ -1,0 +1,18 @@
+representation_type: perceptual
+integration_type: context
+budget: 512
+token_per_image: 16
+num_views: 1
+memory_token_dim: 4096
+vision_dim: 2176
+pos_emb_dim: 768
+use_pos_emb: true
+pos_hidden_dim: 768
+token_drop_stride: 8
+token_drop_keptsize: 2048
+
+perceptual_memory:
+  type: frame_sampling
+
+symbolic_memory:
+  type: simple_subgoal
