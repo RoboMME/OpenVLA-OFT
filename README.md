@@ -79,6 +79,150 @@ See [LIBERO.md](LIBERO.md) for fine-tuning/evaluating on LIBERO simulation bench
 
 See [ALOHA.md](ALOHA.md) for fine-tuning/evaluating on real-world ALOHA robot tasks.
 
+### RoboMME Training and Evaluation
+
+Fine-tune and evaluate OpenVLA-OFT on [RoboMME](https://github.com/RoboMME/robomme_policy_learning) with memory-augmented training.
+
+#### Step 1: Data Preprocessing
+
+Preprocess raw HDF5 RoboMME data into training-ready format with precomputed visual token embeddings from OpenVLA's frozen vision backbone (SigLIP + DINOv2 fused, 2176-dim pre-projector):
+
+```bash
+python scripts/build_openvla_memory_dataset.py \
+  --raw_data_path data/robomme_data_h5 \
+  --preprocessed_data_path /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
+  --vla_path /home/daiyp/openvla-oft/openvla-7b \
+  --batch_size 32 \
+  --num_transform_workers 8 \
+  --num_write_workers 8
+```
+
+`batch_size` / `num_transform_workers` / `num_write_workers` govern GPU batch, CPU image-transform parallelism, and async `.npz` write parallelism respectively — scale with the machine.
+
+This produces the following structure under `preprocessed_data_path/`:
+```
+├── meta/
+│   ├── stats.json
+│   └── dataset_statistics.json        (action/proprio quantiles for normalization)
+├── data/*.pkl                         (per execution-step samples)
+└── features/episode_*/
+    ├── token_emb_*.npz                (precomputed visual tokens)
+    └── kept_indices.json              (token dropping indices)
+```
+
+Each `.npz` contains:
+- `image_emb_64`: `(num_views, 64, 2176)` as `uint16` — bit-identical view of `bfloat16` (for token dropping)
+- `image_emb_16`: `(num_views, 16, 2176)` as `uint16` — same encoding (for frame sampling)
+- `state_emb`:    `(state_dim,)` as `float32`
+
+Storing `bfloat16` as `uint16` skips pickle serialization (pure NumPy), roughly halves per-sample file size, and preserves exact bit-level values. The dataset loader reinterprets the bits as `bfloat16` via `torch.from_numpy(u16.view(np.int16)).view(torch.bfloat16)`. Positional embeddings are **not** saved — they are precomputed on-the-fly per worker at dataset init (`<100 MB`, shared across all steps).
+
+#### Step 2: Fine-Tuning
+
+Three supported experiment setups for RoboMME, all using the same preprocessed dataset and LoRA + L1 regression:
+
+**1. No-memory baseline.** Uses `none.yaml` so the RoboMME loader skips both symbolic and perceptual memory paths (apples-to-apples comparison with the memory variants).
+
+```bash
+torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.py \
+  --vla_path /home/daiyp/openvla-oft/openvla-7b \
+  --run_root_dir runs/robomme \
+  --memory_config none.yaml \
+  --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
+  --use_l1_regression True --use_diffusion False --use_film False \
+  --num_images_in_input 1 --use_proprio True \
+  --batch_size 8 --lora_rank 32 \
+  --merge_lora_during_training False \
+  --save_freq 10000 --run_id_note baseline-nomem
+```
+
+**2. Perceptual memory — frame sampling + modulation.** Memory tokens are fused image + 3D pos embeddings, cross-attended at every Llama decoder layer at action-token positions only. The inner vision backbone is auto-frozen so current-observation features stay consistent with precomputed memory features.
+
+```bash
+torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.py \
+  --vla_path /home/daiyp/openvla-oft/openvla-7b \
+  --run_root_dir runs/robomme \
+  --memory_config perceptual-framesamp-modulation.yaml \
+  --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
+  --use_l1_regression True --use_diffusion False --use_film False \
+  --num_images_in_input 1 --use_proprio True \
+  --batch_size 8 --lora_rank 32 \
+  --merge_lora_during_training False \
+  --save_freq 10000 --run_id_note framesamp-mod
+```
+
+**3. Symbolic memory — grounded subgoal.** Per-step grounded subgoal (with coordinate tokens like `at <x, y>`) is prepended to the task description; no visual memory tokens.
+
+```bash
+torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.py \
+  --vla_path /home/daiyp/openvla-oft/openvla-7b \
+  --run_root_dir runs/robomme \
+  --memory_config symbolic-grounded-subgoal.yaml \
+  --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
+  --use_l1_regression True --use_diffusion False --use_film False \
+  --num_images_in_input 1 --use_proprio True \
+  --batch_size 8 --lora_rank 32 \
+  --merge_lora_during_training False \
+  --save_freq 10000 --run_id_note grounded-sg
+```
+
+All three use `--merge_lora_during_training False`. Each checkpoint directory (`runs/robomme/<run_id>--<step>_chkpt`) then contains only:
+- `lora_adapter/`                    — peft adapter
+- `action_head--<step>_checkpoint.pt`
+- `proprio_projector--<step>_checkpoint.pt`
+- (modulation only) `memory_modules--<step>_checkpoint.pt`, `memory_feature_encoder--<step>_checkpoint.pt`
+
+Merge offline once training is done (see Step 2.5). Additional memory configs available in `prismatic/memory/configs/`: `symbolic-simple-subgoal`, `perceptual-framesamp-context`, `perceptual-tokendrop-context`, `perceptual-tokendrop-modulation`.
+
+#### Step 2.5: Offline LoRA Merge
+
+Merge the LoRA adapter into the base OpenVLA weights (with frozen visual encoder) and preserve the sidecar `.pt` files in place:
+
+```bash
+python vla-scripts/merge_lora_weights_and_save.py \
+  --base_checkpoint /home/daiyp/openvla-oft/openvla-7b \
+  --lora_finetuned_checkpoint_dir runs/robomme/<run_id>--<step>_chkpt
+```
+
+The script:
+1. Loads the base OpenVLA checkpoint (frozen vision encoder included).
+2. Loads the LoRA adapter from `<ckpt>/lora_adapter/` and calls `peft.merge_and_unload()`.
+3. For modulation runs, auto-strips any `original_layer.` prefix from adapter keys that arose because `wrap_llama_with_memory` re-parented Llama decoder layers after LoRA was applied.
+4. Writes the merged OpenVLA weights back to `<ckpt>/`, alongside the untouched sidecar files that the eval loader picks up at run time.
+
+#### Step 3: Evaluation
+
+Evaluate a trained model on RoboMME using an HTTP client-server setup (two separate terminals/envs).
+
+**Terminal 1 — Start VLA server** (openvla-oft env):
+```bash
+python vla-scripts/deploy.py \
+  --pretrained_checkpoint <CKPT_PATH> \
+  --unnorm_key robomme \
+  --use_l1_regression True \
+  --num_images_in_input 2 \
+  --use_proprio True \
+  --center_crop True
+```
+
+**Terminal 2 — Run RoboMME evaluation** (robomme env):
+```bash
+cd experiments/robot/robomme
+python run_robomme_eval.py \
+  --host 0.0.0.0 --port 8777 \
+  --use_oracle True --subgoal_type simple_subgoal \
+  --save_dir runs/robomme_eval
+```
+
+Key flags for `run_robomme_eval.py`:
+- `--use_oracle / --use_gemini / --use_qwenvl / --use_memer`: subgoal predictor selection
+- `--subgoal_type`: `simple_subgoal` or `grounded_subgoal`
+- `--only_tasks`: comma-separated task names to evaluate (e.g. `BinFill,MoveCube`)
+- `--num_open_loop_steps`: actions to execute per server query (default 16)
+- `--max_steps`: max steps per episode (default 1300)
+
+Results are saved to `<save_dir>/progress.json` (per-episode) and `<save_dir>/log.json` (final success rates).
+
 ## Support
 
 If you run into any issues, please open a new GitHub issue. If you do not receive a response within 2 business days, please email Moo Jin Kim (moojink@cs.stanford.edu) to bring the issue to his attention.
