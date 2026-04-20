@@ -119,7 +119,11 @@ Storing `bfloat16` as `uint16` skips pickle serialization (pure NumPy), roughly 
 
 #### Step 2: Fine-Tuning
 
-Three supported experiment setups for RoboMME, all using the same preprocessed dataset and LoRA + L1 regression:
+Three supported experiment setups for RoboMME, all using the same preprocessed dataset and LoRA + L1 regression.
+
+**Camera-view policy** (applied consistently across all three experiments below):
+- **Current-observation path** — both views: `--num_images_in_input 2` feeds `full_image` (front) + `wrist_image` concatenated along channels to the vision backbone.
+- **Memory path** — front only: memory tokens are precomputed separately by `build_openvla_memory_dataset.py` using the front camera, so `memory_config.num_views=1` (the default in every shipped config). Mixing memory views would require re-running preprocessing with a different `num_views` AND rebuilding the 3D pos-emb cache.
 
 **1. No-memory baseline.** Uses `none.yaml` so the RoboMME loader skips both symbolic and perceptual memory paths (apples-to-apples comparison with the memory variants).
 
@@ -130,7 +134,7 @@ torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.
   --memory_config none.yaml \
   --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
   --use_l1_regression True --use_diffusion False --use_film False \
-  --num_images_in_input 1 --use_proprio True \
+  --num_images_in_input 2 --use_proprio True \
   --batch_size 8 --lora_rank 32 \
   --merge_lora_during_training False \
   --save_freq 10000 --run_id_note baseline-nomem
@@ -145,7 +149,7 @@ torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.
   --memory_config perceptual-framesamp-modulation.yaml \
   --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
   --use_l1_regression True --use_diffusion False --use_film False \
-  --num_images_in_input 1 --use_proprio True \
+  --num_images_in_input 2 --use_proprio True \
   --batch_size 8 --lora_rank 32 \
   --merge_lora_during_training False \
   --save_freq 10000 --run_id_note framesamp-mod
@@ -160,7 +164,7 @@ torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.
   --memory_config symbolic-grounded-subgoal.yaml \
   --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
   --use_l1_regression True --use_diffusion False --use_film False \
-  --num_images_in_input 1 --use_proprio True \
+  --num_images_in_input 2 --use_proprio True \
   --batch_size 8 --lora_rank 32 \
   --merge_lora_during_training False \
   --save_freq 10000 --run_id_note grounded-sg

@@ -169,8 +169,19 @@ def get_run_id(cfg) -> str:
         if "chkpt" in run_id.split("--")[-1]:
             run_id = "--".join(run_id.split("--")[:-1])
     else:
+        # When the memory pipeline is active, `cfg.dataset_name` is unused — the
+        # dataset is loaded from `cfg.memory_data_dir` and shaped by
+        # `cfg.memory_config`. Reflect that in the run_id instead of leaking the
+        # default RLDS dataset name (e.g. "aloha_scoop_x_into_bowl").
+        if cfg.memory_config is not None and cfg.memory_data_dir is not None:
+            mem_tag = Path(cfg.memory_config).stem                 # "none", "perceptual-framesamp-modulation", ...
+            data_tag = Path(cfg.memory_data_dir).name              # "robomme_preprocessed_openvla"
+            dataset_part = f"{data_tag}+{mem_tag}"
+        else:
+            dataset_part = cfg.dataset_name
+
         run_id = (
-            f"{cfg.vla_path.split('/')[-1]}+{cfg.dataset_name}"
+            f"{cfg.vla_path.split('/')[-1]}+{dataset_part}"
             f"+b{cfg.batch_size * cfg.grad_accumulation_steps}"
             f"+lr-{cfg.learning_rate}"
         )
@@ -287,6 +298,7 @@ def run_forward_pass(
     num_diffusion_steps_train=None,
     use_memory=False,
     memory_feature_encoder=None,
+    memory_as_context: bool = True,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
     Compute model forward pass and metrics for both training and validation.
@@ -363,6 +375,7 @@ def run_forward_pass(
             use_film=use_film,
             memory_tokens=memory_tokens,
             memory_mask=memory_mask,
+            memory_as_context=memory_as_context,
         )
 
     # Get action masks needed for logging
@@ -441,6 +454,7 @@ def run_forward_pass(
                         use_film=use_film,
                         use_memory=use_memory,
                         memory_feature_encoder=memory_feature_encoder,
+                        memory_as_context=memory_as_context,
                     )
 
         metrics.update(
@@ -485,6 +499,7 @@ def run_diffusion_sampling(
     use_film,
     use_memory=False,
     memory_feature_encoder=None,
+    memory_as_context: bool = True,
 ) -> torch.Tensor:
     """
     Run diffusion sampling (reverse diffusion) to generate actions.
@@ -559,6 +574,7 @@ def run_diffusion_sampling(
                 use_film=use_film,
                 memory_tokens=memory_tokens,
                 memory_mask=memory_mask,
+                memory_as_context=memory_as_context,
             )
             # Get last layer hidden states
             last_hidden_states = output.hidden_states[-1]  # (B, seq_len, D)
@@ -630,6 +646,7 @@ def save_training_checkpoint(
     action_head,
     train_dataset,
     distributed_state,
+    memory_feature_encoder=None,
 ) -> None:
     """
     Save all training checkpoints including model components, LoRA adapter, and dataset statistics.
@@ -744,6 +761,8 @@ def run_validation(
     log_step,
     distributed_state,
     val_time_limit,
+    memory_feature_encoder=None,
+    memory_as_context: bool = True,
 ) -> None:
     """
     Compute validation set metrics for logging.
@@ -792,6 +811,7 @@ def run_validation(
                 num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
                 use_memory=(cfg.memory_config is not None),
                 memory_feature_encoder=memory_feature_encoder,
+                memory_as_context=memory_as_context,
             )
 
             # Add the loss value to the metrics
@@ -994,21 +1014,25 @@ def finetune(cfg: FinetuneConfig) -> None:
                         if name in state_dict:
                             param.data = state_dict[name].to(param.device)
 
-    # Instantiate MemoryFeatureEncoder for perceptual memory (fuses image_emb + pos_emb → LLM dim)
+    # Instantiate MemoryFeatureEncoder for perceptual memory (fuses image_emb + pos_emb → LLM dim).
+    # Must match the dtype of its inputs (bf16) since it's called OUTSIDE the VLA autocast block.
+    # Must be DDP-wrapped so its gradients all-reduce across ranks (its params are in the optimizer).
     memory_feature_encoder = None
     if memory_cfg is not None and memory_cfg.representation_type == "perceptual":
         from prismatic.models.memory.mem_encoder import MemoryFeatureEncoder
-        memory_feature_encoder = MemoryFeatureEncoder(
+        mfe = MemoryFeatureEncoder(
             vision_dim=memory_cfg.vision_dim,
             pos_emb_dim=memory_cfg.pos_emb_dim,
             pos_hidden_dim=memory_cfg.pos_hidden_dim,
             output_dim=memory_cfg.memory_token_dim,
             use_pos_emb=memory_cfg.use_pos_emb,
-        ).to(device_id)
+        )
         if cfg.resume:
             state_dict = load_checkpoint("memory_feature_encoder", cfg.vla_path, cfg.resume_step)
-            memory_feature_encoder.load_state_dict(state_dict)
-        print(f"MemoryFeatureEncoder: vision_dim={memory_cfg.vision_dim}, pos_emb_dim={memory_cfg.pos_emb_dim} → {memory_cfg.memory_token_dim}")
+            mfe.load_state_dict(state_dict)
+        mfe = mfe.to(torch.bfloat16).to(device_id)
+        memory_feature_encoder = wrap_ddp(mfe, device_id, find_unused=False)
+        print(f"MemoryFeatureEncoder: vision_dim={memory_cfg.vision_dim}, pos_emb_dim={memory_cfg.pos_emb_dim} → {memory_cfg.memory_token_dim} (bf16, DDP)")
 
     # Wrap VLA with DDP
     vla = wrap_ddp(vla, device_id, find_unused=True)
@@ -1062,7 +1086,12 @@ def finetune(cfg: FinetuneConfig) -> None:
     if cfg.use_diffusion:
         NUM_PATCHES += 1
     # Memory-as-context: memory tokens are prepended to vision patches
-    if memory_cfg is not None and memory_cfg.representation_type == "perceptual" and memory_cfg.integration_type == "context":
+    memory_as_context_flag = (
+        memory_cfg is not None
+        and memory_cfg.representation_type == "perceptual"
+        and memory_cfg.integration_type == "context"
+    )
+    if memory_as_context_flag:
         NUM_PATCHES += memory_cfg.budget
 
     # Instantiate optimizer
@@ -1111,6 +1140,9 @@ def finetune(cfg: FinetuneConfig) -> None:
 
     # We assume that the model takes as input one third-person camera image and 1 or 2 optional wrist camera image(s)
     use_wrist_image = cfg.num_images_in_input > 1
+
+    # Determine which dataset path is active (needed by the val-set guard below and by the dataloader).
+    use_memory_dataset = memory_cfg is not None and cfg.memory_data_dir is not None
 
     # Create training and optional validation datasets
     if memory_cfg is not None and cfg.memory_data_dir is not None:
@@ -1164,7 +1196,6 @@ def finetune(cfg: FinetuneConfig) -> None:
     collator = PaddedCollatorForActionPrediction(
         processor.tokenizer.model_max_length, processor.tokenizer.pad_token_id, padding_side="right"
     )
-    use_memory_dataset = memory_cfg is not None and cfg.memory_data_dir is not None
 
     # For map-style RoboMME dataset with DDP, need DistributedSampler for cross-rank sharding
     train_sampler = None
@@ -1246,6 +1277,7 @@ def finetune(cfg: FinetuneConfig) -> None:
                 num_diffusion_steps_train=cfg.num_diffusion_steps_train if cfg.use_diffusion else None,
                 use_memory=use_memory_dataset,
                 memory_feature_encoder=memory_feature_encoder,
+                memory_as_context=memory_as_context_flag,
             )
 
             # Normalize loss to account for gradient accumulation
@@ -1307,6 +1339,7 @@ def finetune(cfg: FinetuneConfig) -> None:
                     action_head=action_head if (cfg.use_l1_regression or cfg.use_diffusion) else None,
                     train_dataset=train_dataset,
                     distributed_state=distributed_state,
+                    memory_feature_encoder=memory_feature_encoder,
                 )
 
             # Test model on validation set
@@ -1324,6 +1357,8 @@ def finetune(cfg: FinetuneConfig) -> None:
                     log_step=log_step,
                     distributed_state=distributed_state,
                     val_time_limit=cfg.val_time_limit,
+                    memory_feature_encoder=memory_feature_encoder,
+                    memory_as_context=memory_as_context_flag,
                 )
                 # Set model back to training mode after validation
                 vla.train()

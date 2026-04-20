@@ -771,12 +771,16 @@ def get_vla_action(
             all_wrist_pixel_values = [wrist_inputs["pixel_values"] for wrist_inputs in all_wrist_inputs]
             inputs["pixel_values"] = torch.cat([primary_pixel_values] + all_wrist_pixel_values, dim=1)
 
-        # Process proprioception data if used
+        # Process proprioception data if used. Save the RAW (un-normalized) state —
+        # RoboMME trains on delta joint actions (action - state[:7]) and predicts
+        # unnormalized deltas; we add state[:7] back below to recover absolute
+        # joint commands for the simulator.
         proprio = None
+        raw_state = None
         if cfg.use_proprio:
-            proprio = obs["state"]
+            raw_state = np.asarray(obs["state"], dtype=np.float32).copy()
             proprio_norm_stats = vla.norm_stats[cfg.unnorm_key]["proprio"]
-            obs["state"] = normalize_proprio(proprio, proprio_norm_stats)
+            obs["state"] = normalize_proprio(raw_state, proprio_norm_stats)
             proprio = obs["state"]
 
         # Generate action
@@ -800,6 +804,13 @@ def get_vla_action(
                 memory_tokens=memory_tokens,
                 memory_mask=memory_mask,
             )
+
+    # Delta → absolute: predicted actions are unnormalized deltas for dims 0:7
+    # (joints) and absolute for the gripper dim. Add raw state[:7] to recover
+    # absolute joint commands; gripper stays as predicted.
+    if raw_state is not None:
+        action = np.asarray(action, dtype=np.float32)
+        action[:, :7] += raw_state[:7]
 
     # Return action chunk as list of actions
     return [action[i] for i in range(len(action))]

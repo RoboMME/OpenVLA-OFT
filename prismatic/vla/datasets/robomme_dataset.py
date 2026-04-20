@@ -38,6 +38,14 @@ NUM_ACTIONS_CHUNK=20
 ACTION_DIM=8
 IGNORE_INDEX=-100
 
+# Delta-action convention (matches MME-VLA-Suite's make_bool_mask(7, -1)):
+#   first 7 dims (arm joints) → delta against state at chunk-start (broadcast over chunk)
+#   last dim (gripper)        → absolute, untouched
+# compute_robomme_dataset_statistics.py collects q01/q99 on this delta distribution,
+# so normalization below maps delta actions into [-1, 1]. At inference, the eval
+# server unnormalizes back to deltas and adds state[:7] to recover absolute actions.
+DELTA_JOINT_DIMS = 7
+
 
 # === Memory utility functions (ported from MME-VLA-Suite) ===
 
@@ -135,22 +143,39 @@ class RoboMMEMemoryDataset(Dataset):
         return self._pos_emb_dict[spatial_key][start : start + num_views]
 
     def _load_dataset_statistics(self) -> Dict:
-        """Load dataset normalization statistics if available."""
+        """Load BOUNDS_Q99 normalization statistics. Fails loudly if missing —
+        silently training on unnormalized actions would corrupt the policy."""
         stats_path = self.dataset_path / "meta" / "dataset_statistics.json"
-        if stats_path.exists():
-            with open(stats_path) as f:
-                return json.load(f)
-        # Fallback: return placeholder
-        return {
-            "robomme": {
-                "action": {
-                    "q01": np.zeros(ACTION_DIM, dtype=np.float32),
-                    "q99": np.ones(ACTION_DIM, dtype=np.float32),
-                    "mean": np.zeros(ACTION_DIM, dtype=np.float32),
-                    "std": np.ones(ACTION_DIM, dtype=np.float32),
-                }
-            }
-        }
+        if not stats_path.exists():
+            raise FileNotFoundError(
+                f"{stats_path} not found. Run:\n"
+                f"  python scripts/compute_robomme_dataset_statistics.py "
+                f"--preprocessed_data_path {self.dataset_path}"
+            )
+        with open(stats_path) as f:
+            stats = json.load(f)
+
+        # Precompute numpy quantile bounds once for fast __getitem__ normalization.
+        a = stats["robomme"]["action"]
+        self._action_q01 = np.asarray(a["q01"], dtype=np.float32)
+        self._action_q99 = np.asarray(a["q99"], dtype=np.float32)
+
+        p = stats["robomme"].get("proprio")
+        if p is not None:
+            self._proprio_q01 = np.asarray(p["q01"], dtype=np.float32)
+            self._proprio_q99 = np.asarray(p["q99"], dtype=np.float32)
+        else:
+            self._proprio_q01 = self._proprio_q99 = None
+
+        return stats
+
+    @staticmethod
+    def _bounds_q99(x: np.ndarray, q01: np.ndarray, q99: np.ndarray) -> np.ndarray:
+        """BOUNDS_Q99: 2*(x-q01)/(q99-q01) - 1, clipped to [-1, 1]; dead dims → 0."""
+        mask = q01 != q99
+        scaled = 2.0 * (x - q01) / (q99 - q01 + 1e-8) - 1.0
+        scaled = np.clip(scaled, -1.0, 1.0)
+        return np.where(mask, scaled, 0.0).astype(np.float32)
 
     def __len__(self) -> int:
         return self.num_samples
@@ -317,8 +342,14 @@ class RoboMMEMemoryDataset(Dataset):
         with open(pkl_path, "rb") as f:
             data = pickle.load(f)
 
-        # Truncate actions to action_horizon
-        actions = data["actions"][:NUM_ACTIONS_CHUNK]
+        # Convert joint dims to delta (gripper stays absolute), then BOUNDS_Q99 normalize.
+        # Training target = normalized delta chunk. At eval, the server unnormalizes to
+        # delta, then adds state[:7] back to recover absolute joint commands.
+        raw_actions = np.asarray(data["actions"][:NUM_ACTIONS_CHUNK], dtype=np.float32)
+        raw_state_for_delta = np.asarray(data["state"], dtype=np.float32)
+        delta_actions = raw_actions.copy()
+        delta_actions[:, :DELTA_JOINT_DIMS] -= raw_state_for_delta[:DELTA_JOINT_DIMS]
+        actions = self._bounds_q99(delta_actions, self._action_q01, self._action_q99)
 
         # For symbolic memory: randomly switch between subgoal and subgoal_online (50% chance)
         if (
@@ -379,12 +410,19 @@ class RoboMMEMemoryDataset(Dataset):
             pixel_values=pixel_values,
             input_ids=input_ids,
             labels=labels,
-            actions=torch.from_numpy(np.array(actions, dtype=np.float32)),
+            actions=torch.from_numpy(actions),  # already normalized above
         )
 
-        # Add proprio if needed
-        if self.use_proprio and "state" in data:
-            return_dict["proprio"] = torch.from_numpy(np.array(data["state"], dtype=np.float32))
+        # Add proprio (absolute state, BOUNDS_Q99-normalized) if needed.
+        # Note: state is NOT converted to delta — only joint actions are delta.
+        if self.use_proprio:
+            assert self._proprio_q01 is not None, (
+                "use_proprio=True but dataset_statistics.json has no proprio stats. "
+                "Re-run compute_robomme_dataset_statistics.py."
+            )
+            return_dict["proprio"] = torch.from_numpy(
+                self._bounds_q99(raw_state_for_delta, self._proprio_q01, self._proprio_q99)
+            )
 
         # --- Perceptual memory ---
         if self.memory_config.representation_type == "perceptual":

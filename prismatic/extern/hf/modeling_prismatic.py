@@ -574,8 +574,15 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
         use_film: bool = False,
         memory_tokens: Optional[torch.FloatTensor] = None,
         memory_mask: Optional[torch.BoolTensor] = None,
+        memory_as_context: bool = True,
     ) -> Union[Tuple, PrismaticCausalLMOutputWithPast]:
-        """Run a forward pass through the VLM, returning a PrismaticCausalLMOutputWithPast instance."""
+        """Run a forward pass through the VLM, returning a PrismaticCausalLMOutputWithPast instance.
+
+        memory_as_context: if True, memory_tokens are prepended to vision patches (memory-as-context
+            integration). If False, memory_tokens are passed to wrapped LLaMA decoder layers for
+            cross-attention modulation only (memory-as-modulation) and NOT prepended — so
+            NUM_PATCHES stays unchanged and action-token slicing is unaffected.
+        """
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -683,9 +690,13 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
                 all_actions_mask = all_actions_mask.unsqueeze(-1)  # (B, seq_len, 1)
                 input_embeddings = input_embeddings * ~all_actions_mask
 
-            # [Memory-as-Context] Prepend memory tokens before vision patches
+            # [Memory-as-Context] Prepend memory tokens before vision patches.
+            # Only fires for context-mode integration; modulation mode hands tokens to the
+            # wrapped decoder layers (via _set_memory_modulation_context) and must NOT
+            # prepend, otherwise NUM_PATCHES in finetune.py disagrees and action-token
+            # slicing at `last_hidden_states[:, num_patches:-1]` misaligns.
             memory_prepended_mask = None
-            if memory_tokens is not None:
+            if memory_tokens is not None and memory_as_context:
                 # memory_tokens: (B, budget, D) already in LLM embedding space
                 memory_tokens = memory_tokens.to(projected_patch_embeddings.dtype).to(projected_patch_embeddings.device)
                 if memory_mask is not None:
@@ -887,6 +898,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         NUM_PATCHES,
         NUM_PROMPT_TOKENS,
         noisy_action_projector,
+        prepended_mask=None,
     ):
         """Run diffusion-based action prediction"""
         # Clone embedding for reuse in each timestep
@@ -925,7 +937,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
 
             # Build multimodal embeddings and attention mask
             multimodal_embeddings, multimodal_attention_mask = self._build_multimodal_attention(
-                input_embeddings, projected_patch_embeddings, attention_mask
+                input_embeddings, projected_patch_embeddings, attention_mask, prepended_mask=prepended_mask
             )
 
             # Forward pass through language model
@@ -969,6 +981,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         NUM_PATCHES,
         NUM_PROMPT_TOKENS,
         action_head=None,
+        prepended_mask=None,
     ):
         """Run L1 regression-based continuous action prediction or discrete action tokens prediction."""
         # Zero out action token embeddings
@@ -977,7 +990,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
 
         # Build multimodal embeddings and attention mask
         multimodal_embeddings, multimodal_attention_mask = self._build_multimodal_attention(
-            input_embeddings, projected_patch_embeddings, attention_mask
+            input_embeddings, projected_patch_embeddings, attention_mask, prepended_mask=prepended_mask
         )
 
         # Forward pass through language model
@@ -1037,6 +1050,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
         use_film: bool = False,
         memory_tokens: Optional[torch.FloatTensor] = None,
         memory_mask: Optional[torch.BoolTensor] = None,
+        memory_as_context: bool = True,
         **kwargs: str,
     ) -> np.ndarray:
         """Predict actions from input sequence, with options for different prediction methods.
@@ -1097,13 +1111,19 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
                 projected_patch_embeddings, proprio, proprio_projector
             )
 
-        # [Memory-as-Context] Prepend memory tokens before vision patches at inference
-        if memory_tokens is not None:
-            memory_tokens = memory_tokens.to(projected_patch_embeddings.dtype).to(projected_patch_embeddings.device)
+        # [Memory-as-Context] Prepend memory tokens before vision patches at inference.
+        # Skip prepending for memory-as-modulation (tokens are routed to wrapped decoder
+        # layers via _set_memory_modulation_context instead).
+        memory_prepended_mask = None
+        if memory_tokens is not None and memory_as_context:
+            memory_tokens_prepend = memory_tokens.to(projected_patch_embeddings.dtype).to(projected_patch_embeddings.device)
             if memory_mask is not None:
-                # Zero out padding memory tokens so they don't contribute to attention
-                memory_tokens = memory_tokens * memory_mask.unsqueeze(-1).to(memory_tokens.dtype)
-            projected_patch_embeddings = torch.cat([memory_tokens, projected_patch_embeddings], dim=1)
+                memory_prepended_mask = memory_mask.to(dtype=torch.bool, device=projected_patch_embeddings.device)
+            else:
+                memory_prepended_mask = torch.ones(
+                    memory_tokens_prepend.shape[:2], dtype=torch.bool, device=projected_patch_embeddings.device
+                )
+            projected_patch_embeddings = torch.cat([memory_tokens_prepend, projected_patch_embeddings], dim=1)
 
         # Use diffusion if provided, otherwise use regression or discrete prediction
         use_diffusion = noisy_action_projector is not None and hasattr(action_head, "noise_scheduler")
@@ -1114,7 +1134,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
             NUM_PATCHES += 1
         if use_diffusion:
             NUM_PATCHES += 1
-        if memory_tokens is not None:
+        if memory_tokens is not None and memory_as_context:
             NUM_PATCHES += memory_tokens.shape[1]
 
         # [Memory-as-Modulation] Set memory context on wrapped decoder layers for inference
@@ -1140,6 +1160,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
                 NUM_PATCHES,
                 NUM_PROMPT_TOKENS,
                 noisy_action_projector,
+                prepended_mask=memory_prepended_mask,
             )
         else:
             # Run regression or discrete token-based prediction
@@ -1152,6 +1173,7 @@ class OpenVLAForActionPrediction(PrismaticForConditionalGeneration):
                 NUM_PATCHES,
                 NUM_PROMPT_TOKENS,
                 action_head,
+                prepended_mask=memory_prepended_mask,
             )
 
         # [Memory-as-Modulation] Clear memory context after inference
