@@ -189,7 +189,6 @@ class EpisodeEvaluator:
 
             # Execute one action
             action = epstate.action_plan.popleft()
-            print("executing action:", action)
             obs, stop_flag, success_flag = env_runner.step(action)
             epstate.count += 1
 
