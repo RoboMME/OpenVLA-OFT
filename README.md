@@ -206,7 +206,7 @@ python vla-scripts/deploy.py \
   --use_l1_regression True \
   --num_images_in_input 2 \
   --use_proprio True \
-  --center_crop True
+  --center_crop False
 ```
 
 **Terminal 2 — Run RoboMME evaluation** (robomme env):

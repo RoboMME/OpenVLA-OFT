@@ -141,8 +141,7 @@ class PaddedCollatorForActionPrediction:
 
         # Stack proprio
         if "proprio" in instances[0]:
-            proprio = [instance["proprio"] for instance in instances]
-            proprio = torch.Tensor(np.squeeze(np.stack(proprio)))
+            proprio = torch.stack([torch.as_tensor(instance["proprio"]).clone() for instance in instances])
         else:
             proprio = None
 

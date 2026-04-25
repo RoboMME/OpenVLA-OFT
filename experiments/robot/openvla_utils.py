@@ -679,6 +679,11 @@ def normalize_proprio(proprio: np.ndarray, norm_stats: Dict[str, Any]) -> np.nda
     return normalized_proprio
 
 
+def _is_robomme_cfg(cfg: Any) -> bool:
+    """Return True for RoboMME checkpoints/eval configs."""
+    return str(getattr(cfg, "unnorm_key", "")) == "robomme"
+
+
 def prepare_images_for_vla(images: List[np.ndarray], cfg: Any) -> List[Image.Image]:
     """
     Prepare images for VLA input by resizing and cropping as needed.
@@ -691,20 +696,23 @@ def prepare_images_for_vla(images: List[np.ndarray], cfg: Any) -> List[Image.Ima
         List[Image.Image]: Processed images ready for the model
     """
     processed_images = []
+    is_robomme = _is_robomme_cfg(cfg)
 
     for image in images:
         # Validate format
         check_image_format(image)
 
-        # Resize if needed
-        if image.shape != (OPENVLA_IMAGE_SIZE, OPENVLA_IMAGE_SIZE, 3):
+        # RoboMME training passes raw simulator frames directly into the HF
+        # OpenVLA processor; do not pre-resize/crop here or deployment will
+        # use a different image pipeline from training.
+        if not is_robomme and image.shape != (OPENVLA_IMAGE_SIZE, OPENVLA_IMAGE_SIZE, 3):
             image = resize_image_for_policy(image, OPENVLA_IMAGE_SIZE)
 
         # Convert to PIL image
         pil_image = Image.fromarray(image).convert("RGB")
 
         # Apply center crop if configured
-        if cfg.center_crop:
+        if cfg.center_crop and not is_robomme:
             pil_image = center_crop_image(pil_image)
 
         processed_images.append(pil_image)
@@ -809,8 +817,12 @@ def get_vla_action(
     # (joints) and absolute for the gripper dim. Add raw state[:7] to recover
     # absolute joint commands; gripper stays as predicted.
     if raw_state is not None:
-        action = np.asarray(action, dtype=np.float32)
         action[:, :7] += raw_state[:7]
+        if _is_robomme_cfg(cfg):
+            # RoboMME demonstrations use discrete gripper commands {-1, +1}.
+            # The L1 head can output small overshoots (e.g. -1.02), so make the
+            # deployment command match the action convention seen in training.
+            action[:, -1] = np.where(action[:, -1] >= 0.0, 1.0, -1.0)
 
     # Return action chunk as list of actions
     return [action[i] for i in range(len(action))]

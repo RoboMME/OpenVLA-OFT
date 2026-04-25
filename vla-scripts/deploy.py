@@ -14,6 +14,7 @@ Endpoints:
 import os.path
 
 # ruff: noqa: E402
+from PIL import Image
 import json_numpy
 
 json_numpy.patch()
@@ -30,7 +31,6 @@ import torch
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from PIL import Image
 from transformers import AutoModelForVision2Seq, AutoProcessor
 
 from experiments.robot.openvla_utils import (
@@ -164,6 +164,9 @@ class OpenVLAServer:
 
     def reset_memory(self, payload: Dict[str, Any] = None):
         """Reset memory buffer for a new episode. Optionally add video demo frames."""
+        if self.memory_buffer is None:
+            return JSONResponse({"status": "no_memory"})
+
         if self.memory_buffer is not None:
             self.memory_buffer.reset()
             print("[deploy] Memory buffer reset")

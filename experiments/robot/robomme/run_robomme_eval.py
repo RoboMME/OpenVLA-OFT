@@ -37,20 +37,32 @@ from utils import (
 )
 
 # --- HTTP client ---
-try:
-    import json_numpy
+import json_numpy  # noqa: E402
 
-    json_numpy.patch()
-except ImportError:
-    pass
+json_numpy.patch()
 
 import requests  # noqa: E402
 
 
+# NOTE: `json_numpy.patch()` patches `json.dumps` module-level, but `requests` ignores
+# that (it calls its vendored JSON encoder for `json=<payload>`). Pre-serialize with
+# `json_numpy.dumps(...)` and pass as raw body via `data=` + explicit content-type.
+_JSON_HEADERS = {"Content-Type": "application/json"}
+
+
+def _post_with_numpy(url: str, payload: dict):
+    return requests.post(url, data=json_numpy.dumps(payload), headers=_JSON_HEADERS)
+
+
 def get_action_from_server(observation: dict, server_endpoint: str) -> list:
-    """Send observation to OpenVLA-OFT HTTP server, return action chunk."""
-    response = requests.post(server_endpoint, json=observation)
-    return response.json()
+    """Send observation to OpenVLA-OFT HTTP server, return action chunk.
+
+    Server-side `json_numpy.patch()` encodes numpy arrays as dicts with a
+    `__numpy__` key; `response.json()` (stdlib) leaves them as dicts, so
+    decode with `json_numpy.loads` to recover numpy arrays.
+    """
+    response = _post_with_numpy(server_endpoint, observation)
+    return json_numpy.loads(response.text)
 
 
 # --- Observation formatting ---
@@ -177,6 +189,7 @@ class EpisodeEvaluator:
 
             # Execute one action
             action = epstate.action_plan.popleft()
+            print("executing action:", action)
             obs, stop_flag, success_flag = env_runner.step(action)
             epstate.count += 1
 
@@ -218,7 +231,7 @@ class EpisodeEvaluator:
         """Send a single frame to the server's memory buffer (no inference)."""
         add_frame_endpoint = f"http://{self.cfg.host}:{self.cfg.port}/add_frame"
         try:
-            requests.post(add_frame_endpoint, json={"full_image": image, "state": state})
+            _post_with_numpy(add_frame_endpoint, {"full_image": image, "state": state})
         except Exception:
             pass  # Non-critical; buffer will still work with fewer frames
 
@@ -229,7 +242,7 @@ class EpisodeEvaluator:
             payload["images"] = [np.array(img) for img in images]
             payload["states"] = [np.array(s, dtype=np.float32) for s in (states or [])]
         try:
-            requests.post(self.reset_endpoint, json=payload)
+            _post_with_numpy(self.reset_endpoint, payload)
             print(f"[robomme] Server memory reset (seeded {len(images or [])} frames)")
         except Exception as e:
             print(f"[robomme] Warning: failed to reset server memory: {e}")

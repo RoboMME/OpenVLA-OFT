@@ -16,7 +16,7 @@ Given a training checkpoint directory produced by `finetune.py` with
 
 Usage:
     python vla-scripts/merge_lora_weights_and_save.py \
-        --base_checkpoint openvla/openvla-7b \
+        --base_checkpoint openvla-7b \
         --lora_finetuned_checkpoint_dir runs/<run_id>--<step>_chkpt
 """
 
