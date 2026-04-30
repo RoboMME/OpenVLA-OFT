@@ -78,7 +78,7 @@ def format_instruction(task_goal: str, subgoal: Optional[str]) -> str:
     """
     instruction = task_goal.lower()
     if subgoal is not None:
-        instruction = f"Current subgoal: {subgoal}. Task: {instruction}"
+        instruction = f"Task: {instruction}\nCurrent subgoal: {subgoal}"
     return instruction
 
 
@@ -130,9 +130,9 @@ class RoboMMEEvalConfig:
     use_gemini: bool = False
     subgoal_type: Optional[str] = None
     gemini_model_name: str = "gemini-2.5-pro"
-    qwenvl_simpleSG_adapter_path: str = "runs/ckpts/vlm_subgoal_predictor/qwenvl/simple_subgoal/checkpoint-1400"
-    qwenvl_groundSG_adapter_path: str = "runs/ckpts/vlm_subgoal_predictor/qwenvl/grounded_subgoal/checkpoint-1200"
-    memer_adapter_path: str = "runs/ckpts/vlm_subgoal_predictor/memer/grounded_subgoal/checkpoint-1300"
+    qwenvl_simpleSG_adapter_path: str = "/home/daiyp/MME-VLA-Suite/runs/ckpts/vlm_subgoal_predictor/qwenvl/simple_subgoal/checkpoint-1400"
+    qwenvl_groundSG_adapter_path: str = "/home/daiyp/MME-VLA-Suite/runs/ckpts/vlm_subgoal_predictor/qwenvl/grounded_subgoal/checkpoint-1200"
+    memer_adapter_path: str = "/home/daiyp/MME-VLA-Suite/runs/ckpts/vlm_subgoal_predictor/memer/grounded_subgoal/checkpoint-1300"
     subgoal_keep_period: int = 1
 
     # Compatibility fields expected by MME-VLA subgoal_predictor / check_args

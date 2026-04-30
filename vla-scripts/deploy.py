@@ -193,6 +193,7 @@ class OpenVLAServer:
 
             observation = payload
             instruction = observation["instruction"]
+            print("[deploy] Received instruction:", instruction)
 
             # Prepare memory tokens from buffer
             memory_tokens, memory_mask = self._prepare_memory_tokens(observation)

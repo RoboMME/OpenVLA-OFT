@@ -33,29 +33,31 @@ class SimpleRMSNorm(nn.Module):
 
 
 class FiLMRMSNorm(nn.Module):
-    """RMSNorm with FiLM conditioning from memory cross-attention.
+    """Pure FiLM modulation: y = x * (1 + scale) + shift, where scale/shift come from `cond`.
 
-    output = RMSNorm(x) * (1 + scale) + shift
-    where scale and shift are projected from the conditioning vector.
+    The CALLER is responsible for normalizing `x` first (e.g. via the original
+    LlamaRMSNorm so that the pretrained per-channel scale is preserved). With
+    zero-init on `cond_proj`, this module is EXACT IDENTITY at step 0:
+        scale = 0, shift = 0  →  y = x
+    so wrapping a pretrained model adds no perturbation at start (AdaLN-Zero
+    pattern from DiT). The cond_proj gradients are non-zero from step 1 onward
+    because mem_attn (its upstream) keeps its standard Kaiming init, so the
+    learning signal flows through `mem_mod_vec → cond_proj` even though the
+    output is multiplicatively gated by zero.
     """
 
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(self, dim: int):
         super().__init__()
-        self.eps = eps
-        # Projection from conditioning vector to scale + shift
         self.cond_proj = nn.Linear(dim, dim * 2, bias=False)
-        # Initialize with small random weights (not pure zeros, following MME-VLA)
-        nn.init.normal_(self.cond_proj.weight, std=0.01)
+        # Zero-init → guarantees identity at step 0. The model boots up matching
+        # the no-memory baseline; FiLM can only IMPROVE from there as cond_proj learns.
+        nn.init.zeros_(self.cond_proj.weight)
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        dtype = x.dtype
-        x_float = x.float()
-        var = x_float.pow(2).mean(dim=-1, keepdim=True)
-        normed = (x_float * torch.rsqrt(var + self.eps)).to(dtype)
-        # FiLM: project conditioning to scale and shift
+        # Pure FiLM — assumes `x` is already normalized by the caller
         modulation = self.cond_proj(cond)  # (B, T, 2*D)
-        mod_scale, mod_shift = modulation.chunk(2, dim=-1)
-        return normed * (1 + mod_scale) + mod_shift
+        scale, shift = modulation.chunk(2, dim=-1)
+        return x * (1 + scale) + shift
 
 
 # Keep backward-compatible alias

@@ -118,28 +118,36 @@ class MemoryModulatedLlamaLayer(nn.Module):
         )
         hidden_states = residual + hidden_states
 
-        # 2. Pre-MLP normalization with memory modulation at action token positions
-        # For non-action tokens: standard post_attention_layernorm
-        # For action tokens: FiLMRMSNorm REPLACES post_attention_layernorm (it already includes
-        # RMSNorm, so no separate LayerNorm is needed — matching MME-VLA's design)
+        # 2. Pre-MLP normalization with memory modulation at action token positions.
+        # All tokens go through the original LlamaRMSNorm (which preserves the pretrained
+        # learned per-channel scale `llama_weight`). At action positions, we ADD a pure FiLM
+        # modulation on top — this respects the pretrained scaling and is exact-identity at
+        # init (because FiLMRMSNorm.cond_proj is zero-init: scale = shift = 0 → y = x).
         residual = hidden_states
-        normed_hidden = original.post_attention_layernorm(hidden_states)
+        normed_hidden = original.post_attention_layernorm(hidden_states)  # all positions
 
-        # At action positions: get un-normed hidden states, apply cross-attention + FiLM norm
-        action_hidden = torch.gather(
-            hidden_states,  # un-normed (FiLMRMSNorm includes its own normalization)
+        # Pull the ALREADY-NORMED action tokens (LlamaRMSNorm output) for FiLM.
+        normed_action = torch.gather(
+            normed_hidden,
+            dim=1,
+            index=action_token_positions.unsqueeze(-1).expand(-1, -1, normed_hidden.shape[-1]),
+        )  # (B, A, D)
+
+        # Cross-attention computes the conditioning vector. We pass the UN-NORMED
+        # hidden states here so mem_attn's own pre-norm (q_norm) handles scaling —
+        # matches MME-VLA's choice and gives mem_attn a scale-invariant input.
+        action_hidden_unnorm = torch.gather(
+            hidden_states,
             dim=1,
             index=action_token_positions.unsqueeze(-1).expand(-1, -1, hidden_states.shape[-1]),
         )  # (B, A, D)
+        mem_mod_vec = self.mem_attn(action_hidden_unnorm, memory_tokens, memory_mask)  # (B, A, D)
 
-        # Cross-attention: action tokens query memory tokens → conditioning vector
-        mem_mod_vec = self.mem_attn(action_hidden, memory_tokens, memory_mask)  # (B, A, D)
+        # Pure FiLM ON TOP of the LlamaRMSNorm output: y = normed_action * (1 + scale) + shift.
+        # At init, cond_proj is zero → y = normed_action exactly → identity wrt baseline.
+        modulated_action = self.mem_film_norm(normed_action, mem_mod_vec)  # (B, A, D)
 
-        # FiLM-conditioned RMSNorm: replaces post_attention_layernorm at action positions
-        # output = RMSNorm(action_hidden) * (1 + scale) + shift, where scale/shift from mem_mod_vec
-        modulated_action = self.mem_film_norm(action_hidden, mem_mod_vec)  # (B, A, D)
-
-        # Scatter modulated action tokens back, replacing the standard-normed values
+        # Scatter modulated action tokens back (non-action positions keep LlamaRMSNorm output).
         normed_hidden = normed_hidden.clone()
         normed_hidden.scatter_(
             dim=1,

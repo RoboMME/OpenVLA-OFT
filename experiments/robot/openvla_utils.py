@@ -763,8 +763,16 @@ def get_vla_action(
         # Extract primary image and additional images
         primary_image = all_images.pop(0)
 
-        # Build VLA prompt
-        prompt = f"In: What action should the robot take to {task_label.lower()}?\nOut:"
+        # Build VLA prompt.
+        # NOTE: legacy callers (LIBERO) rely on the .lower() to match a training
+        # pipeline that lowercases the task description. RoboMME with symbolic
+        # memory, however, embeds *capitalized* labels ("Task:", "Current subgoal:")
+        # into the instruction at the client; training preserves these exactly so
+        # the LLM tokenizes them as distinct tokens. Lowering would silently
+        # destroy the subgoal conditioning. Auto-detect by looking for the
+        # client-injected labels and skip .lower() in that case.
+        _has_labels = "Task:" in task_label or "Current subgoal:" in task_label
+        prompt = f"In: What action should the robot take to {task_label if _has_labels else task_label.lower()}?\nOut:"
 
         # Process primary image
         inputs = processor(prompt, primary_image).to(DEVICE, dtype=torch.bfloat16)
@@ -779,14 +787,15 @@ def get_vla_action(
             all_wrist_pixel_values = [wrist_inputs["pixel_values"] for wrist_inputs in all_wrist_inputs]
             inputs["pixel_values"] = torch.cat([primary_pixel_values] + all_wrist_pixel_values, dim=1)
 
-        # Process proprioception data if used. Save the RAW (un-normalized) state —
-        # RoboMME trains on delta joint actions (action - state[:7]) and predicts
-        # unnormalized deltas; we add state[:7] back below to recover absolute
-        # joint commands for the simulator.
+        # Capture the raw (un-normalized) state regardless of `use_proprio`:
+        # RoboMME training applies delta joint actions (action - state[:7])
+        # unconditionally inside the dataset, so the delta→absolute reconstruction
+        # below MUST run at eval time — even when no proprio token is fed to the
+        # model. Decoupling these two concerns prevents the silent failure we
+        # observed when `use_proprio=False` policies sent raw deltas to the sim.
+        raw_state = np.asarray(obs["state"], dtype=np.float32).copy() if "state" in obs else None
         proprio = None
-        raw_state = None
-        if cfg.use_proprio:
-            raw_state = np.asarray(obs["state"], dtype=np.float32).copy()
+        if cfg.use_proprio and raw_state is not None:
             proprio_norm_stats = vla.norm_stats[cfg.unnorm_key]["proprio"]
             obs["state"] = normalize_proprio(raw_state, proprio_norm_stats)
             proprio = obs["state"]
