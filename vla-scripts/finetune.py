@@ -21,7 +21,7 @@ from huggingface_hub import HfApi, snapshot_download
 from peft import LoraConfig, PeftModel, get_peft_model
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import MultiStepLR
+from torch.optim.lr_scheduler import CosineAnnealingLR, MultiStepLR
 from torch.utils.data import DataLoader
 from transformers import AutoConfig, AutoImageProcessor, AutoModelForVision2Seq, AutoProcessor
 from transformers.modeling_outputs import CausalLMOutputWithPast
@@ -88,7 +88,9 @@ class FinetuneConfig:
     batch_size: int = 8                              # Batch size per device (total batch size = batch_size * num GPUs)
     learning_rate: float = 5e-4                      # Learning rate
     lr_warmup_steps: int = 0                         # Number of steps to warm up learning rate (from 10% to 100%)
-    num_steps_before_decay: int = 100_000            # Number of steps before LR decays by 10x
+    lr_scheduler: str = "multistep"                  # LR schedule: "multistep" (10x decay at num_steps_before_decay) | "cosine"
+    num_steps_before_decay: int = 100_000            # (multistep only) Number of steps before LR decays by 10x
+    lr_min_ratio: float = 0.1                        # (cosine only) Final LR = learning_rate * lr_min_ratio (decays over max_steps)
     grad_accumulation_steps: int = 1                 # Number of gradient accumulation steps
     max_steps: int = 200_000                         # Max number of training steps
     use_val_set: bool = False                        # If True, uses validation set and log validation metrics
@@ -1113,11 +1115,25 @@ def finetune(cfg: FinetuneConfig) -> None:
     original_lr = optimizer.param_groups[0]["lr"]
 
     # Create learning rate scheduler
-    scheduler = MultiStepLR(
-        optimizer,
-        milestones=[cfg.num_steps_before_decay],  # Number of steps after which LR will change
-        gamma=0.1,  # Multiplicative factor of learning rate decay
-    )
+    if cfg.lr_scheduler == "multistep":
+        # 10× decay once at `num_steps_before_decay`. Original behavior.
+        scheduler = MultiStepLR(
+            optimizer,
+            milestones=[cfg.num_steps_before_decay],
+            gamma=0.1,
+        )
+    elif cfg.lr_scheduler == "cosine":
+        # Smooth cosine decay from `learning_rate` → `learning_rate * lr_min_ratio` over `max_steps`.
+        # `lr_warmup_steps` (manual code below) still applies on top during the first few steps.
+        scheduler = CosineAnnealingLR(
+            optimizer,
+            T_max=cfg.max_steps,
+            eta_min=cfg.learning_rate * cfg.lr_min_ratio,
+        )
+    else:
+        raise ValueError(
+            f"Unknown lr_scheduler={cfg.lr_scheduler!r}; expected one of {{'multistep', 'cosine'}}"
+        )
 
     # Create Action Tokenizer
     action_tokenizer = ActionTokenizer(processor.tokenizer)
