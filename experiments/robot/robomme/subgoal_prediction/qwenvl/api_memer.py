@@ -25,7 +25,7 @@ class Qwen3VLModelMemER:
         
         print(f"Loading Qwen3-VL-4B-Instruct model Adapter from {adapter_path}")
         self.engine = PtEngine(
-            model_id_or_path='Qwen/Qwen3-VL-4B-Instruct',
+            model_id_or_path='/nfs/turbo/coe-chaijy-unreplicated/pre-trained-weights/Qwen3-VL-4B-Instruct',
             adapters=[adapter_path],
             attn_impl='flash_attention_2' #'sdpa'
         )

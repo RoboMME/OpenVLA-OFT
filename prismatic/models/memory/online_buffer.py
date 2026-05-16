@@ -114,11 +114,25 @@ class OnlineMemoryBuffer:
 
         Returns:
             (num_patches, vision_dim) float32 array.
+
+        Note: the shared `vision_backbone` is globally configured (via
+        `set_num_images_in_input(...)`) for the current-observation path, which
+        may use 2 images (front + wrist, 12 channels = 6×2). Memory only encodes
+        ONE frame (front camera, 6 channels = SigLIP 3 + DINOv2 3), so we
+        temporarily set num_images_in_input=1 around this call, then restore.
         """
         pil_image = Image.fromarray(image)
         pixel_values = self.image_transform(pil_image).unsqueeze(0)
         pixel_values = pixel_values.to(self.device, dtype=torch.bfloat16)
-        patch_features = self.vision_backbone(pixel_values)
+
+        prev_num_images = self.vision_backbone.get_num_images_in_input()
+        if prev_num_images != 1:
+            self.vision_backbone.set_num_images_in_input(1)
+        try:
+            patch_features = self.vision_backbone(pixel_values)
+        finally:
+            if prev_num_images != 1:
+                self.vision_backbone.set_num_images_in_input(prev_num_images)
         return patch_features[0].float().cpu().numpy()  # (num_patches, vision_dim)
 
     def add_step(self, image: np.ndarray, state: np.ndarray):

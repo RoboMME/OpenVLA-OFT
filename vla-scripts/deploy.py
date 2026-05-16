@@ -97,19 +97,24 @@ class OpenVLAServer:
                 from prismatic.models.memory.mem_encoder import MemoryFeatureEncoder
                 from prismatic.models.memory.online_buffer import OnlineMemoryBuffer
 
-                # MemoryFeatureEncoder: fuses image_emb + pos_emb → LLM dim
+                # MemoryFeatureEncoder: fuses image_emb + pos_emb → LLM dim.
+                # Must be bf16 to match its inputs (memory_img_emb / memory_pos_emb are
+                # cast to bf16 in `_prepare_memory_tokens`, mirroring training-time finetune.py).
                 self.memory_feature_encoder = MemoryFeatureEncoder(
                     vision_dim=self.memory_cfg.vision_dim,
                     pos_emb_dim=self.memory_cfg.pos_emb_dim,
                     pos_hidden_dim=self.memory_cfg.pos_hidden_dim,
                     output_dim=self.memory_cfg.memory_token_dim,
                     use_pos_emb=self.memory_cfg.use_pos_emb,
-                ).to(cfg.device)
+                ).to(torch.bfloat16).to(cfg.device)
 
-                # Load MemoryFeatureEncoder weights
+                # Load MemoryFeatureEncoder weights. Training wraps this module in DDP,
+                # so the saved state_dict has `module.*` keys — strip them via the shared helper.
                 encoder_path = self._find_checkpoint("memory_feature_encoder")
                 if encoder_path is not None:
-                    self.memory_feature_encoder.load_state_dict(torch.load(encoder_path, map_location=cfg.device))
+                    from experiments.robot.openvla_utils import load_component_state_dict
+                    state_dict = load_component_state_dict(encoder_path)
+                    self.memory_feature_encoder.load_state_dict(state_dict)
                     print(f"Loaded MemoryFeatureEncoder from {encoder_path}")
                 self.memory_feature_encoder.eval()
 
@@ -123,6 +128,82 @@ class OpenVLAServer:
                 )
                 print(f"OnlineMemoryBuffer initialized: type={self.memory_cfg.perceptual_memory.type}, "
                       f"budget={self.memory_cfg.budget}")
+
+        # === Train/deploy contract self-check ===
+        # Catch the three classes of train/deploy drift that have surfaced in this codebase
+        # (DDP-prefix, dtype, image-preprocessing) at server boot rather than at first /act call.
+        self._validate_setup()
+
+    def _validate_setup(self) -> None:
+        """Assert train/deploy contract holds before serving any requests.
+
+        Surfaces drift as a clear startup error so requests don't silently 500 later.
+        Covers the three failure modes already observed in this codebase:
+          1. MemoryFeatureEncoder not in bf16 → matmul dtype mismatch.
+          2. MemoryFeatureEncoder shapes inconsistent with `memory_cfg`
+             (stale checkpoint vs. config), or DDP-prefix not stripped.
+          3. `--center_crop True` paired with a `memory_config` that was trained
+             on uncropped images (RoboMME convention).
+        """
+        # ---- vision-backbone num_images_in_input matches deploy config ----
+        actual_n_imgs = self.vla.vision_backbone.get_num_images_in_input()
+        if actual_n_imgs != self.cfg.num_images_in_input:
+            raise RuntimeError(
+                f"vision_backbone.num_images_in_input={actual_n_imgs} but "
+                f"cfg.num_images_in_input={self.cfg.num_images_in_input}. "
+                f"`get_vla` should have set these equal — check for a model-loading regression."
+            )
+
+        if self.memory_feature_encoder is None:
+            return
+
+        # ---- (1) Encoder dtype: must match its inputs (bf16) ----
+        enc_dtype = next(self.memory_feature_encoder.parameters()).dtype
+        if enc_dtype != torch.bfloat16:
+            raise RuntimeError(
+                f"MemoryFeatureEncoder is {enc_dtype}, expected torch.bfloat16. "
+                f"Inputs are cast to bf16 in `_prepare_memory_tokens`, so a non-bf16 encoder "
+                f"will crash at the first matmul. Cast with `.to(torch.bfloat16)` before "
+                f"calling load_state_dict."
+            )
+
+        # ---- (2) Encoder shapes match memory_cfg (catches stale ckpts / wrong yaml) ----
+        cfg = self.memory_cfg
+        if cfg.use_pos_emb:
+            pos_proj_w = self.memory_feature_encoder.pos_proj.weight
+            assert pos_proj_w.shape == (cfg.pos_hidden_dim, cfg.pos_emb_dim), (
+                f"MemoryFeatureEncoder.pos_proj.weight has shape {tuple(pos_proj_w.shape)}, "
+                f"but memory_cfg implies (pos_hidden_dim={cfg.pos_hidden_dim}, "
+                f"pos_emb_dim={cfg.pos_emb_dim}). Stale checkpoint or YAML mismatch."
+            )
+            expected_enc_in = cfg.vision_dim + cfg.pos_hidden_dim
+        else:
+            expected_enc_in = cfg.vision_dim
+        enc_w = self.memory_feature_encoder.encoder.weight
+        assert enc_w.shape == (cfg.memory_token_dim, expected_enc_in), (
+            f"MemoryFeatureEncoder.encoder.weight has shape {tuple(enc_w.shape)}, "
+            f"but memory_cfg implies (memory_token_dim={cfg.memory_token_dim}, "
+            f"expected_in={expected_enc_in}=vision_dim+pos_hidden_dim). "
+            f"Stale checkpoint or YAML mismatch."
+        )
+
+        # ---- (3) center_crop sanity (RoboMME training does not crop) ----
+        if self.cfg.center_crop:
+            print(
+                "[deploy] WARNING: `--center_crop=True` is set with a memory_config. "
+                "RoboMME training does NOT crop images, so this creates a 10% "
+                "train/eval distribution shift on the current-observation images "
+                "(objects near the edges disappear). If this checkpoint was trained "
+                "on uncropped images (default for RoboMME), pass `--center_crop=False`."
+            )
+
+        print(f"[deploy] Memory setup validated:")
+        print(f"  encoder dtype:       {enc_dtype}")
+        print(f"  encoder.in_dim:      {enc_w.shape[1]} (= vision_dim {cfg.vision_dim} "
+              f"+ pos_hidden_dim {cfg.pos_hidden_dim})" if cfg.use_pos_emb else
+              f"  encoder.in_dim:      {enc_w.shape[1]} (= vision_dim {cfg.vision_dim})")
+        print(f"  encoder.out_dim:     {enc_w.shape[0]} (= memory_token_dim {cfg.memory_token_dim})")
+        print(f"  num_images_in_input: {actual_n_imgs}")
 
     def _find_checkpoint(self, module_name: str) -> Optional[str]:
         """Find a checkpoint file for a given module name in the pretrained checkpoint dir."""

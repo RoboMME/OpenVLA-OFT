@@ -92,6 +92,16 @@ def parse_args():
     parser.add_argument("--vla_path", type=str, default="openvla-7b", help="Path to OpenVLA model")
     parser.add_argument("--max_episodes", type=int, default=None)
     parser.add_argument("--num_views", type=int, default=1, help="Number of camera views (1=front only)")
+    parser.add_argument(
+        "--token_drop_keptsize", type=int, default=TOKEN_DROP_KEPTSIZE,
+        help=(
+            f"Max heap size during token-drop scoring (default {TOKEN_DROP_KEPTSIZE}). "
+            "Pass -1 (or 0) to disable pruning entirely so the saved kept_indices.json contains "
+            "ALL scored entries — this makes the train-time `step ≤ k` filter equivalent to the "
+            "eval-time online heap state at step k (Option C: removes the train/eval semantic "
+            "asymmetry described in OnlineMemoryBuffer._prepare_token_dropping)."
+        ),
+    )
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--batch_size", type=int, default=32, help="Batch size for vision encoding")
     parser.add_argument("--num_transform_workers", type=int, default=8, help="CPU threads for parallel image preprocessing")
@@ -272,6 +282,11 @@ class TokenDropScorer:
     def __init__(self, num_views: int = 1, stride: int = TOKEN_DROP_STRIDE, max_kept: int = TOKEN_DROP_KEPTSIZE):
         self.num_views = num_views
         self.stride = stride
+        # max_kept <= 0 disables pruning (Option C): the heap accumulates EVERY scored entry,
+        # so kept_indices.json contains the full per-step scoring history. The training-time
+        # filter `step <= k` then matches the eval-time online heap state at step k exactly,
+        # eliminating the train/eval semantic asymmetry.
+        self.prune_enabled = max_kept > 0
         self.max_kept = max_kept
         self.heap = []
         self.last_scored_step = -1
@@ -321,7 +336,7 @@ class TokenDropScorer:
                     if diff[patch_idx] < 1e-4:
                         continue
                     heapq.heappush(self.heap, (diff[patch_idx], step_idx, view_idx, patch_idx))
-                    if len(self.heap) > self.max_kept:
+                    if self.prune_enabled and len(self.heap) > self.max_kept:
                         heapq.heappop(self.heap)
 
             self.last_scored_step += self.stride
@@ -443,6 +458,7 @@ class DatasetProcessor:
         visualize: bool = False,
         num_transform_workers: int = 8,
         num_write_workers: int = 8,
+        token_drop_keptsize: int = TOKEN_DROP_KEPTSIZE,
     ):
         self.raw_data_path = raw_data_path
         self.dataset_path = preprocessed_data_path
@@ -472,7 +488,10 @@ class DatasetProcessor:
         print(f"Write workers: {num_write_workers}")
 
         # Token drop scorer
-        self.token_scorer = TokenDropScorer(num_views=num_views)
+        self.token_scorer = TokenDropScorer(num_views=num_views, max_kept=token_drop_keptsize)
+        if not self.token_scorer.prune_enabled:
+            print(f"Token-drop pruning DISABLED (max_kept={token_drop_keptsize}); "
+                  "kept_indices.json will contain ALL scored entries.")
 
     @staticmethod
     def _bf16_to_u16(tensor: torch.Tensor) -> np.ndarray:
@@ -685,6 +704,7 @@ if __name__ == "__main__":
         visualize=args.visualize,
         num_transform_workers=args.num_transform_workers,
         num_write_workers=args.num_write_workers,
+        token_drop_keptsize=args.token_drop_keptsize,
     )
     processor.run()
 

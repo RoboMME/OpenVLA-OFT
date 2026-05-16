@@ -6,6 +6,27 @@
 
 **Summary video: https://youtu.be/T3Zkkr_NTSA**
 
+## RoboMME Memory-Augmented Adaptation
+
+This fork adapts OpenVLA-OFT for **memory-augmented** policy learning on the
+[RoboMME](https://github.com/RoboMME/robomme_policy_learning) benchmark. On top of upstream OpenVLA-OFT it adds:
+
+- **New `ROBOMME` platform** auto-detected in `prismatic/vla/constants.py` (20-step action chunk, 8-dim action, q99 normalization), evaluated with two camera views (third-person + wrist) and proprioception.
+- **A pluggable memory framework** (`prismatic/memory/`, `prismatic/models/memory/`) selected via a single `--memory_config` YAML. Seven shipped configs in `prismatic/memory/configs/`:
+  - `none` — no-memory baseline (apples-to-apples).
+  - **Symbolic**: `symbolic-simple-subgoal`, `symbolic-grounded-subgoal` — subgoals injected as natural-language tokens (context integration).
+  - **Perceptual**: `perceptual-{framesamp,tokendrop}-{context,modulation}` — precomputed visual memory tokens added as extra context, or FiLM-modulated at action-token positions.
+- **Memory dataset preprocessing** (`scripts/build_openvla_memory_dataset.py`): precomputes frozen-backbone visual memory tokens + 3D positional embeddings from raw RoboMME HDF5.
+- **Memory-aware training / serving / eval**: `vla-scripts/finetune.py` and `vla-scripts/deploy.py` take `--memory_config`; `experiments/robot/robomme/run_robomme_eval.py` is an HTTP eval client with oracle / QwenVL / Gemini / MemER subgoal predictors.
+- **Ready-to-run Slurm scripts** for every variant in `scripts/slurm/`.
+
+Training uses LoRA (rank 32) + L1-regression action head, AdamW, bf16, on a frozen
+LLaMA-2-7B backbone (the inner ViT is additionally frozen for perceptual-memory
+variants so current-observation features match the precomputed memory features).
+Evaluation runs as a two-environment client/server (server: `openvla-oft` env,
+client: `robomme` env). See **[RoboMME Training and Evaluation](#robomme-training-and-evaluation)**
+below for the full step-by-step.
+
 ## System Requirements
 
 Inference:
