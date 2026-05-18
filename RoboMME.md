@@ -143,6 +143,9 @@ Because `--merge_lora_during_training False`, each checkpoint dir
 - (modulation only) `memory_modules--<step>_checkpoint.pt`,
   `memory_feature_encoder--<step>_checkpoint.pt`
 
+
+Our trained OpenVLA-OFT checkpoints are available <https://huggingface.co/Yinpei/robomme_openvlaoft>
+
 ---
 
 ## Step 3: Offline LoRA Merge
@@ -209,20 +212,6 @@ Results are written to `<save_dir>/.../log.json` (final success rates) and
 
 ---
 
-## Pretrained Checkpoints
-
-Trained OpenVLA-OFT checkpoints: <https://huggingface.co/Yinpei/robomme_openvlaoft>
-
-```bash
-huggingface-cli download Yinpei/robomme_openvlaoft --local-dir runs/robomme_openvlaoft
-```
-
-These are already LoRA-merged (Step 3 applied) — point `deploy.py
---pretrained_checkpoint` directly at a variant subdirectory, all released at
-training step 110k.
-
----
-
 ## Results
 
 Success rate (%) on the 16 RoboMME tasks across 4 suites. Symbolic variants use
@@ -248,3 +237,13 @@ variants evaluated at training step 110k.
 | Imitation | PatternLock | 14 | 12 | 14 | 6 |
 | Imitation | RouteStick | 10 | 8 | 28 | 12 |
 | **Overall** | | **21.63** | **19.50** | **9.50** | **9.13** |
+
+
+---
+> This is only a **basic adaptation** of OpenVLA-OFT to RoboMME. We currently
+> evaluate memory-as-context only (memory-as-expert/modulation don't fit
+> OpenVLA's single-transformer backbone well), and we find OpenVLA-OFT tends to
+> ignore the grounding information in subgoals and is not as capable as π0.5 on
+> RoboMME tasks. If you obtain better results with OpenVLA-OFT, do not hesitate
+> to submit your models following [this guideline](https://github.com/RoboMME/robomme_benchmark?tab=readme-ov-file#-submit-your-models).
+
