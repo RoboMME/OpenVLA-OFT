@@ -1,3 +1,8 @@
+# Adapt OpenVLA-OFT to RoboMME benchmark
+See [RoboMME.md](RoboMME.md) for adapting OpenVLA-OFT to [RoboMME](https://github.com/RoboMME/robomme_benchmark) tasks.
+
+
+
 # Fine-Tuning Vision-Language-Action Models: Optimizing Speed and Success
 
 **Project website: https://openvla-oft.github.io/**
@@ -79,7 +84,6 @@ See [LIBERO.md](LIBERO.md) for fine-tuning/evaluating on LIBERO simulation bench
 
 See [ALOHA.md](ALOHA.md) for fine-tuning/evaluating on real-world ALOHA robot tasks.
 
-See [RoboMME.md](RoboMME.md) for adapting OpenVLA-OFT to [RoboMME](https://github.com/RoboMME/robomme_benchmark) tasks.
 
 ## Support
 
