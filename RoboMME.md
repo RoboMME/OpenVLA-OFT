@@ -1,169 +1,250 @@
 # RoboMME Memory-Augmented Adaptation
 
-This fork adapts OpenVLA-OFT for **memory-augmented** policy learning on the
-[RoboMME](https://github.com/RoboMME/robomme_policy_learning) benchmark. On top of upstream OpenVLA-OFT it adds:
+This adapts OpenVLA-OFT for **memory-augmented** policy learning on the
+[RoboMME](https://github.com/RoboMME/robomme_benchmark) benchmark. On top of
+upstream OpenVLA-OFT it adds:
 
-- **New `ROBOMME` platform** auto-detected in `prismatic/vla/constants.py` (20-step action chunk, 8-dim action, q99 normalization), evaluated with two camera views (third-person + wrist) and proprioception.
-- **A pluggable memory framework** (`prismatic/memory/`, `prismatic/models/memory/`) selected via a single `--memory_config` YAML. Seven shipped configs in `prismatic/memory/configs/`:
-  - `none` — no-memory baseline (apples-to-apples).
-  - **Symbolic**: `symbolic-simple-subgoal`, `symbolic-grounded-subgoal` — subgoals injected as natural-language tokens (context integration).
-  - **Perceptual**: `perceptual-{framesamp,tokendrop}-{context,modulation}` — precomputed visual memory tokens added as extra context, or FiLM-modulated at action-token positions.
-- **Memory dataset preprocessing** (`scripts/build_openvla_memory_dataset.py`): precomputes frozen-backbone visual memory tokens + 3D positional embeddings from raw RoboMME HDF5.
-- **Memory-aware training / serving / eval**: `vla-scripts/finetune.py` and `vla-scripts/deploy.py` take `--memory_config`; `experiments/robot/robomme/run_robomme_eval.py` is an HTTP eval client with oracle / QwenVL / Gemini / MemER subgoal predictors.
+- **New `ROBOMME` platform** auto-detected in `prismatic/vla/constants.py`
+  (20-step action chunk, 8-dim action, q01/q99 normalization), evaluated with
+  two camera views (third-person + wrist) and proprioception.
+- **A pluggable memory framework** (`prismatic/memory/`, `prismatic/models/memory/`)
+  selected by a single `--memory_config` YAML.
+- **Memory dataset preprocessing** (`scripts/build_openvla_memory_dataset.py`):
+  precomputes frozen-backbone visual memory tokens + 3D positional embeddings.
+- **Memory-aware training / serving / eval**: `vla-scripts/finetune.py` and
+  `vla-scripts/deploy.py` take `--memory_config`;
+  `experiments/robot/robomme/run_robomme_eval.py` is an HTTP eval client with
+  oracle / QwenVL / Gemini / MemER subgoal predictors.
 - **Ready-to-run Slurm scripts** for every variant in `scripts/slurm/`.
 
-Training uses LoRA (rank 32) + L1-regression action head, AdamW, bf16, on a frozen
-LLaMA-2-7B backbone (the inner ViT is additionally frozen for perceptual-memory
-variants so current-observation features match the precomputed memory features).
-Evaluation runs as a two-environment client/server (server: `openvla-oft` env,
-client: `robomme` env). See **[RoboMME Training and Evaluation](#robomme-training-and-evaluation)**
-below for the full step-by-step.
+Training uses LoRA (rank 32) + an L1-regression action head, AdamW, bf16, on a
+frozen LLaMA-2-7B backbone (the inner ViT is additionally frozen for
+perceptual-memory variants so current-observation features match the
+precomputed memory features).
 
+### Memory configs (`prismatic/memory/configs/`)
 
-### RoboMME Training and Evaluation
+| Config | Family | What it does |
+|---|---|---|
+| `symbolic-simple-subgoal.yaml` | Symbolic | Plain-language subgoal prepended to the prompt. |
+| `symbolic-grounded-subgoal.yaml` | Symbolic | Subgoal with coordinate tokens (`at <x, y>`) prepended to the prompt. |
+| `perceptual-framesamp-context.yaml` | Perceptual | Frame-sampled visual memory tokens added as extra context tokens. |
+| `perceptual-tokendrop-context.yaml` | Perceptual | Token-dropped visual memory tokens added as extra context tokens. |
+| `perceptual-framesamp-modulation.yaml` | Perceptual | Frame-sampled memory FiLM-modulated at action-token positions. |
+| `perceptual-tokendrop-modulation.yaml` | Perceptual | Token-dropped memory FiLM-modulated at action-token positions. |
 
-Fine-tune and evaluate OpenVLA-OFT on [RoboMME](https://github.com/RoboMME/robomme_policy_learning) with memory-augmented training.
+---
 
-#### Step 1: Data Preprocessing
+## Setup
 
-Preprocess raw HDF5 RoboMME data into training-ready format with precomputed visual token embeddings from OpenVLA's frozen vision backbone (SigLIP + DINOv2 fused, 2176-dim pre-projector):
+Set up the `openvla-oft` conda/micromamba env per [SETUP.md](SETUP.md), and
+install RoboMME as in
+[MME-VLA-Suite](https://github.com/RoboMME/robomme_policy_learning/tree/main/examples/robomme).
+Evaluation uses two environments: the VLA server runs in `openvla-oft`, the
+RoboMME client in `robomme`.
+
+Paths below are relative to the repo root; `openvla-7b` is the local base
+OpenVLA-OFT checkpoint.
+
+---
+
+## Step 1: Data
+
+### Option A — Download the preprocessed dataset (recommended)
+
+```bash
+huggingface-cli download Yinpei/robomme_data_preprocessed_openvla_oft \
+  --repo-type dataset \
+  --local-dir data/robomme_preprocessed_openvla
+```
+
+Dataset: <https://huggingface.co/datasets/Yinpei/robomme_data_preprocessed_openvla_oft>
+
+### Option B — Preprocess from raw HDF5
+
+Convert raw RoboMME HDF5 into training-ready samples with precomputed visual
+token embeddings from OpenVLA's frozen vision backbone (SigLIP + DINOv2 fused,
+2176-dim pre-projector):
 
 ```bash
 python scripts/build_openvla_memory_dataset.py \
   --raw_data_path data/robomme_data_h5 \
-  --preprocessed_data_path /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
-  --vla_path /home/daiyp/openvla-oft/openvla-7b \
-  --batch_size 32 \
-  --num_transform_workers 8 \
-  --num_write_workers 8
+  --preprocessed_data_path data/robomme_preprocessed_openvla \
+  --vla_path openvla-7b \
+  --batch_size 32 --num_transform_workers 8 --num_write_workers 8
 ```
 
-`batch_size` / `num_transform_workers` / `num_write_workers` govern GPU batch, CPU image-transform parallelism, and async `.npz` write parallelism respectively — scale with the machine.
+`batch_size` / `num_transform_workers` / `num_write_workers` govern GPU batch,
+CPU image-transform parallelism, and async `.npz` write parallelism — scale to
+the machine.
 
-This produces the following structure under `preprocessed_data_path/`:
+**Output layout** (`data/robomme_preprocessed_openvla/`):
+
 ```
 ├── meta/
 │   ├── stats.json
-│   └── dataset_statistics.json        (action/proprio quantiles for normalization)
-├── data/*.pkl                         (per execution-step samples)
+│   └── dataset_statistics.json    # action/proprio q01/q99 for normalization
+├── data/*.pkl                     # per execution-step samples
 └── features/episode_*/
-    ├── token_emb_*.npz                (precomputed visual tokens)
-    └── kept_indices.json              (token dropping indices)
+    ├── token_emb_*.npz            # precomputed visual tokens
+    └── kept_indices.json          # token-dropping indices
 ```
 
-Each `.npz` contains:
-- `image_emb_64`: `(num_views, 64, 2176)` as `uint16` — bit-identical view of `bfloat16` (for token dropping)
-- `image_emb_16`: `(num_views, 16, 2176)` as `uint16` — same encoding (for frame sampling)
-- `state_emb`:    `(state_dim,)` as `float32`
+Each `.npz` holds: `image_emb_64` `(num_views, 64, 2176)` and `image_emb_16`
+`(num_views, 16, 2176)` as `uint16` (a bit-identical view of `bfloat16`, for
+token-dropping and frame-sampling respectively), and `state_emb` `(state_dim,)`
+as `float32`. Storing bf16 as uint16 skips pickle, halves file size, and is
+bit-exact; the loader reinterprets it via
+`torch.from_numpy(u16.view(np.int16)).view(torch.bfloat16)`. Positional
+embeddings are **not** saved — they are recomputed per worker at dataset init
+(<100 MB, shared across steps).
 
-Storing `bfloat16` as `uint16` skips pickle serialization (pure NumPy), roughly halves per-sample file size, and preserves exact bit-level values. The dataset loader reinterprets the bits as `bfloat16` via `torch.from_numpy(u16.view(np.int16)).view(torch.bfloat16)`. Positional embeddings are **not** saved — they are precomputed on-the-fly per worker at dataset init (`<100 MB`, shared across all steps).
+---
 
-#### Step 2: Fine-Tuning
+## Step 2: Fine-Tuning
 
-Three supported experiment setups for RoboMME, all using the same preprocessed dataset and LoRA + L1 regression.
+**Camera-view policy** (all variants): the current-observation path uses both
+views (`--num_images_in_input 2` → front + wrist); the memory path uses the
+front view only (memory tokens were precomputed at `num_views=1`, the default in
+every shipped config). Changing memory views requires re-running Step 1 Option B
+with a different `--num_views`.
 
-**Camera-view policy** (applied consistently across all three experiments below):
-- **Current-observation path** — both views: `--num_images_in_input 2` feeds `full_image` (front) + `wrist_image` concatenated along channels to the vision backbone.
-- **Memory path** — front only: memory tokens are precomputed separately by `build_openvla_memory_dataset.py` using the front camera, so `memory_config.num_views=1` (the default in every shipped config). Mixing memory views would require re-running preprocessing with a different `num_views` AND rebuilding the 3D pos-emb cache.
-
-**1. No-memory baseline.** Uses `none.yaml` so the RoboMME loader skips both symbolic and perceptual memory paths (apples-to-apples comparison with the memory variants).
+Run the parameterized command below, filling `<CONFIG>` / `<BATCH>` / `<LR>` /
+`<MAX_STEPS>` from the table:
 
 ```bash
 torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.py \
-  --vla_path /home/daiyp/openvla-oft/openvla-7b \
+  --vla_path openvla-7b \
   --run_root_dir runs/robomme \
-  --memory_config none.yaml \
-  --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
+  --memory_config <CONFIG> \
+  --memory_data_dir data/robomme_preprocessed_openvla \
   --use_l1_regression True --use_diffusion False --use_film False \
   --num_images_in_input 2 --use_proprio True \
-  --batch_size 8 --lora_rank 32 \
+  --batch_size <BATCH> --lora_rank 32 \
   --merge_lora_during_training False \
-  --save_freq 10000 --run_id_note baseline-nomem
+  --learning_rate <LR> --max_steps <MAX_STEPS> --save_freq 10000 \
+  --run_id_note <NOTE>
 ```
 
-**2. Perceptual memory — frame sampling + modulation.** Memory tokens are fused image + 3D pos embeddings, cross-attended at every Llama decoder layer at action-token positions only. The inner vision backbone is auto-frozen so current-observation features stay consistent with precomputed memory features.
+| Variant | `<CONFIG>` | `<BATCH>` (per GPU) | `<LR>` |
+|---|---|---|---|
+| Symbolic (simple / grounded) | `symbolic-*-subgoal.yaml` | 16 | `5e-4` |
+| Perceptual + context | `perceptual-*-context.yaml` | 12 | `5e-4` |
+| Perceptual + modulation | `perceptual-*-modulation.yaml` | 12 | `1e-4` |
 
-```bash
-torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.py \
-  --vla_path /home/daiyp/openvla-oft/openvla-7b \
-  --run_root_dir runs/robomme \
-  --memory_config perceptual-framesamp-modulation.yaml \
-  --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
-  --use_l1_regression True --use_diffusion False --use_film False \
-  --num_images_in_input 2 --use_proprio True \
-  --batch_size 8 --lora_rank 32 \
-  --merge_lora_during_training False \
-  --save_freq 10000 --run_id_note framesamp-mod
-```
+The exact per-variant Slurm scripts are in `scripts/slurm/` (2× GPU DDP).
 
-**3. Symbolic memory — grounded subgoal.** Per-step grounded subgoal (with coordinate tokens like `at <x, y>`) is prepended to the task description; no visual memory tokens.
+Because `--merge_lora_during_training False`, each checkpoint dir
+(`runs/robomme/<run_id>--<step>_chkpt`) contains only:
 
-```bash
-torchrun --standalone --nnodes 1 --nproc-per-node NUM_GPUS vla-scripts/finetune.py \
-  --vla_path /home/daiyp/openvla-oft/openvla-7b \
-  --run_root_dir runs/robomme \
-  --memory_config symbolic-grounded-subgoal.yaml \
-  --memory_data_dir /data/daiyp/openvla-oft/data/robomme_preprocessed_openvla \
-  --use_l1_regression True --use_diffusion False --use_film False \
-  --num_images_in_input 2 --use_proprio True \
-  --batch_size 8 --lora_rank 32 \
-  --merge_lora_during_training False \
-  --save_freq 10000 --run_id_note grounded-sg
-```
-
-All three use `--merge_lora_during_training False`. Each checkpoint directory (`runs/robomme/<run_id>--<step>_chkpt`) then contains only:
-- `lora_adapter/`                    — peft adapter
+- `lora_adapter/` — peft adapter
 - `action_head--<step>_checkpoint.pt`
 - `proprio_projector--<step>_checkpoint.pt`
-- (modulation only) `memory_modules--<step>_checkpoint.pt`, `memory_feature_encoder--<step>_checkpoint.pt`
+- (modulation only) `memory_modules--<step>_checkpoint.pt`,
+  `memory_feature_encoder--<step>_checkpoint.pt`
 
-Merge offline once training is done (see Step 2.5). Additional memory configs available in `prismatic/memory/configs/`: `symbolic-simple-subgoal`, `perceptual-framesamp-context`, `perceptual-tokendrop-context`, `perceptual-tokendrop-modulation`.
+---
 
-#### Step 2.5: Offline LoRA Merge
+## Step 3: Offline LoRA Merge
 
-Merge the LoRA adapter into the base OpenVLA weights (with frozen visual encoder) and preserve the sidecar `.pt` files in place:
+Merge the LoRA adapter into the base weights (frozen visual encoder included),
+preserving the sidecar `.pt` files in place:
 
 ```bash
 python vla-scripts/merge_lora_weights_and_save.py \
-  --base_checkpoint /home/daiyp/openvla-oft/openvla-7b \
+  --base_checkpoint openvla-7b \
   --lora_finetuned_checkpoint_dir runs/robomme/<run_id>--<step>_chkpt
 ```
 
-The script:
-1. Loads the base OpenVLA checkpoint (frozen vision encoder included).
-2. Loads the LoRA adapter from `<ckpt>/lora_adapter/` and calls `peft.merge_and_unload()`.
-3. For modulation runs, auto-strips any `original_layer.` prefix from adapter keys that arose because `wrap_llama_with_memory` re-parented Llama decoder layers after LoRA was applied.
-4. Writes the merged OpenVLA weights back to `<ckpt>/`, alongside the untouched sidecar files that the eval loader picks up at run time.
+It loads the base checkpoint, applies `peft.merge_and_unload()`, auto-strips any
+`original_layer.` prefix introduced by `wrap_llama_with_memory` (modulation
+runs), and writes merged weights back into `<ckpt>/` next to the untouched
+sidecar files.
 
-#### Step 3: Evaluation
+---
 
-Evaluate a trained model on RoboMME using an HTTP client-server setup (two separate terminals/envs).
+## Step 4: Evaluation
 
-**Terminal 1 — Start VLA server** (openvla-oft env):
+Two terminals / two envs.
+
+**Terminal 1 — VLA server** (`openvla-oft` env):
+
 ```bash
 python vla-scripts/deploy.py \
   --pretrained_checkpoint <CKPT_PATH> \
+  --memory_config <CONFIG> \
   --unnorm_key robomme \
-  --use_l1_regression True \
-  --num_images_in_input 2 \
-  --use_proprio True \
-  --center_crop False
+  --use_l1_regression True --use_film False \
+  --num_images_in_input 2 --use_proprio True \
+  --center_crop False --lora_rank 32 \
+  --host 0.0.0.0 --port 8777
 ```
 
-**Terminal 2 — Run RoboMME evaluation** (robomme env):
+**Terminal 2 — RoboMME client** (`robomme` env):
+
 ```bash
 cd experiments/robot/robomme
 python run_robomme_eval.py \
   --host 0.0.0.0 --port 8777 \
-  --use_oracle True --subgoal_type simple_subgoal \
-  --save_dir runs/robomme_eval
+  --policy_name openvla_oft --save_dir runs/evaluation
 ```
 
-Key flags for `run_robomme_eval.py`:
-- `--use_oracle / --use_gemini / --use_qwenvl / --use_memer`: subgoal predictor selection
-- `--subgoal_type`: `simple_subgoal` or `grounded_subgoal`
-- `--only_tasks`: comma-separated task names to evaluate (e.g. `BinFill,MoveCube`)
-- `--num_open_loop_steps`: actions to execute per server query (default 16)
-- `--max_steps`: max steps per episode (default 1300)
+For symbolic configs, add a subgoal predictor and type, e.g.
+`--use_qwenvl True --subgoal_type grounded_subgoal`.
 
-Results are saved to `<save_dir>/progress.json` (per-episode) and `<save_dir>/log.json` (final success rates).
+Key client flags:
+
+- `--use_oracle / --use_gemini / --use_qwenvl / --use_memer` — subgoal predictor
+- `--subgoal_type` — `simple_subgoal` or `grounded_subgoal`
+- `--only_tasks` — comma-separated subset (e.g. `BinFill,MoveCube`)
+- `--num_open_loop_steps` — actions executed per server query (default 16)
+- `--max_steps` — max steps per episode (default 1300)
+
+Results are written to `<save_dir>/.../log.json` (final success rates) and
+`progress.json` (per-episode).
+
+> Eval is **deterministic**: the L1 action head is a plain forward pass (no
+> diffusion sampling) and RoboMME test episodes are fixed, so a single run
+> reproduces exactly.
+
+---
+
+## Pretrained Checkpoints
+
+Trained OpenVLA-OFT checkpoints: <https://huggingface.co/Yinpei/robomme_openvlaoft>
+
+```bash
+huggingface-cli download Yinpei/robomme_openvlaoft --local-dir runs/robomme_openvlaoft
+```
+
+These are already LoRA-merged (Step 3 applied) — point `deploy.py
+--pretrained_checkpoint` directly at a variant subdirectory, all released at
+training step 110k.
+
+---
+
+## Results
+
+Success rate (%) on the 16 RoboMME tasks across 4 suites. Symbolic variants use
+the **QwenVL** subgoal predictor. Single deterministic eval (seed 42). Memory
+variants evaluated at training step 110k.
+
+| Suite | Task | SimpleSG +QwenVL | GroundSG +QwenVL | FrameSamp +Context | TokenDrop +Context |
+|---|---|---|---|---|---|
+| Counting | BinFill | 48 | 44 | 6 | 16 |
+| Counting | PickXtimes | 50 | 40 | 10 | 14 |
+| Counting | SwingXtimes | 20 | 16 | 2 | 6 |
+| Counting | StopCube | 2 | 0 | 0 | 0 |
+| Permanence | VideoUnmask | 22 | 46 | 6 | 12 |
+| Permanence | ButtonUnmask | 0 | 2 | 0 | 0 |
+| Permanence | VideoUnmaskSwap | 24 | 22 | 8 | 8 |
+| Permanence | ButtonUnmaskSwap | 2 | 0 | 0 | 0 |
+| Reference | PickHighlight | 22 | 18 | 10 | 10 |
+| Reference | VideoRepick | 34 | 20 | 4 | 8 |
+| Reference | VideoPlaceButton | 30 | 32 | 20 | 20 |
+| Reference | VideoPlaceOrder | 18 | 24 | 18 | 16 |
+| Imitation | MoveCube | 48 | 26 | 26 | 18 |
+| Imitation | InsertPeg | 2 | 2 | 0 | 0 |
+| Imitation | PatternLock | 14 | 12 | 14 | 6 |
+| Imitation | RouteStick | 10 | 8 | 28 | 12 |
+| **Overall** | | **21.63** | **19.50** | **9.50** | **9.13** |
