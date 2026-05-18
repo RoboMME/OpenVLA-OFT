@@ -32,5 +32,4 @@ torchrun --standalone --nnodes 1 --nproc-per-node 2 vla-scripts/finetune.py \
 --max_steps 160005 --save_freq 10000 \
 --run_id_note simpleSG_prior_long \
 --wandb_entity=<WANDB_ENTITY> \
---wandb_project=openvlaoft_robomme \
---resume True --resume_step 130000
+--wandb_project=openvlaoft_robomme

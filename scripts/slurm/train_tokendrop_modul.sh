@@ -32,4 +32,5 @@ torchrun --standalone --nnodes 1 --nproc-per-node 2 vla-scripts/finetune.py \
 --max_steps 160005 --save_freq 10000 \
 --run_id_note tokendrop_modul_long \
 --wandb_entity=<WANDB_ENTITY> \
---wandb_project=openvlaoft_robomme
+--wandb_project=openvlaoft_robomme \
+--learning_rate 1e-4

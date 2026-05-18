@@ -46,7 +46,7 @@ BRIDGE_CONSTANTS = {
 ROBOMME_CONSTANTS = {
     "NUM_ACTIONS_CHUNK": 20,
     "ACTION_DIM": 8,
-    "PROPRIO_DIM": 8,  # No proprio for RoboMMA
+    "PROPRIO_DIM": 8,
     "ACTION_PROPRIO_NORMALIZATION_TYPE": NormalizationType.BOUNDS_Q99,
 }
 
@@ -62,7 +62,7 @@ def detect_robot_platform():
     elif "bridge" in cmd_args:
         return "BRIDGE"
     else:
-        # Default to LIBERO if unclear
+        # This fork targets RoboMME, so default to ROBOMME when unspecified
         return "ROBOMME"
 
 
